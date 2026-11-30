@@ -87,6 +87,7 @@ OL_TASK = 48
 
 # Outlook OlRuleType / OlRuleExecuteOption values for inbox rules.
 OL_RULE_RECEIVE = 0
+OL_FOLDER_DELETED_ITEMS = 3
 OL_RULE_EXECUTE_ALL_MESSAGES = 0
 
 # IDispatch::Invoke flag for a by-reference property put. pywin32's late binding
@@ -596,17 +597,31 @@ def set_com_ref(obj, prop, value):
     obj._oleobj_.Invoke(dispid, 0, DISPATCH_PROPERTYPUTREF, False, value._oleobj_)
 
 
+def is_deleted_items(folder):
+    """True if `folder` is its store's Deleted Items folder."""
+    deleted = folder.Store.GetDefaultFolder(OL_FOLDER_DELETED_ITEMS)
+    return bool(folder.Session.CompareEntryIDs(folder.EntryID, deleted.EntryID))
+
+
 def rule_to_dict(rule):
     """Describe a rule's sender, subject, and exception conditions and its
-    move/delete action. Other condition and action kinds aren't reported."""
+    move/delete action. Other condition and action kinds aren't reported.
+
+    Exchange saves a delete action as a move to Deleted Items, so a move there
+    is reported as `delete`, the way the rule was created.
+    """
     conditions, actions = rule.Conditions, rule.Actions
 
     def texts(condition, attr):
         return list(getattr(condition, attr) or ()) if condition.Enabled else []
 
     move_to = None
-    if actions.MoveToFolder.Enabled and actions.MoveToFolder.Folder is not None:
-        move_to = actions.MoveToFolder.Folder.FolderPath
+    delete = bool(actions.Delete.Enabled)
+    target = actions.MoveToFolder.Folder if actions.MoveToFolder.Enabled else None
+    if target is not None and is_deleted_items(target):
+        delete = True
+    elif target is not None:
+        move_to = target.FolderPath
     return {
         "name": rule.Name,
         "enabled": bool(rule.Enabled),
@@ -616,7 +631,7 @@ def rule_to_dict(rule):
         "subject": texts(conditions.Subject, "Text"),
         "except_subject": texts(rule.Exceptions.Subject, "Text"),
         "move_to": move_to,
-        "delete": bool(actions.Delete.Enabled),
+        "delete": delete,
     }
 
 
