@@ -85,6 +85,17 @@ FOLDER_SEARCH_MAX_VISITED = 500
 OL_APPOINTMENT = 26
 OL_TASK = 48
 
+# Outlook OlRuleType / OlRuleExecuteOption values for inbox rules.
+OL_RULE_RECEIVE = 0
+OL_RULE_EXECUTE_ALL_MESSAGES = 0
+
+# IDispatch::Invoke flag for a by-reference property put. pywin32's late binding
+# assigns properties with a plain put (DISPATCH_PROPERTYPUT), which Outlook
+# silently ignores for object-valued rule properties such as
+# MoveOrCopyRuleAction.Folder; Rules.Save() then rejects the rule as having
+# "invalid actions or conditions".
+DISPATCH_PROPERTYPUTREF = 8
+
 # Error codes that mean "no item has this EntryID". get_item_by_id returns None
 # for these and raises for every other failure.
 # - MAPI_E_NOT_FOUND (0x8004010F) and MAPI_E_INVALID_ENTRYID (0x80040107).
@@ -572,6 +583,58 @@ def _com_operation(action):
 def _warn_skipped(what, error):
     """Report one item skipped inside a list loop; the call as a whole goes on."""
     print(f"Warning: skipped {what}: {error}", file=sys.stderr)
+
+
+def set_com_ref(obj, prop, value):
+    """Assign an object-valued COM property by reference (DISPATCH_PROPERTYPUTREF).
+
+    A plain `obj.prop = value` is a by-value put under pywin32's late binding,
+    which Outlook ignores for MoveOrCopyRuleAction.Folder: the property reads
+    back as None and the rule set fails to save.
+    """
+    dispid = obj._oleobj_.GetIDsOfNames(prop)
+    obj._oleobj_.Invoke(dispid, 0, DISPATCH_PROPERTYPUTREF, False, value._oleobj_)
+
+
+def rule_to_dict(rule):
+    """Describe a rule's sender, subject, and exception conditions and its
+    move/delete action. Other condition and action kinds aren't reported."""
+    conditions, actions = rule.Conditions, rule.Actions
+
+    def texts(condition, attr):
+        return list(getattr(condition, attr) or ()) if condition.Enabled else []
+
+    move_to = None
+    if actions.MoveToFolder.Enabled and actions.MoveToFolder.Folder is not None:
+        move_to = actions.MoveToFolder.Folder.FolderPath
+    return {
+        "name": rule.Name,
+        "enabled": bool(rule.Enabled),
+        "order": rule.ExecutionOrder,
+        "local_only": bool(rule.IsLocalRule),
+        "from": texts(conditions.SenderAddress, "Address"),
+        "subject": texts(conditions.Subject, "Text"),
+        "except_subject": texts(rule.Exceptions.Subject, "Text"),
+        "move_to": move_to,
+        "delete": bool(actions.Delete.Enabled),
+    }
+
+
+def find_rule(rules, name):
+    """Return the rule in `rules` named exactly `name`, or None."""
+    with _com_operation("look up inbox rules"):
+        for rule in rules:
+            if rule.Name == name:
+                return rule
+    return None
+
+
+def require_rule(rules, name):
+    """Like find_rule, but a missing rule raises MailtoolError."""
+    rule = find_rule(rules, name)
+    if rule is None:
+        raise MailtoolError(f"No inbox rule named '{name}'")
+    return rule
 
 
 class OutlookBridge:
@@ -2481,3 +2544,165 @@ class OutlookBridge:
                     "error": "Could not resolve email address",
                     "resolved": False,
                 }
+
+    def get_rules(self):
+        """Return the Rules collection of the default store (the Inbox's store).
+
+        Raises:
+            MailtoolError: If Outlook can't produce it.
+        """
+        inbox = self.get_inbox()
+        with _com_operation("read the inbox rules"):
+            return inbox.Store.GetRules()
+
+    def list_rules(self):
+        """List every inbox rule, in execution order, as dicts (see rule_to_dict).
+
+        Raises:
+            MailtoolError: If the rules can't be read.
+        """
+        rules = self.get_rules()
+        with _com_operation("list inbox rules"):
+            return [rule_to_dict(rule) for rule in rules]
+
+    def _ensure_folder(self, path):
+        """Resolve a "\\"-separated folder path from the default account root,
+        creating any missing segments. Returns (folder, created)."""
+        found = self.get_folder_by_name(path)
+        if found is not None:
+            return found, False
+        parts = [p for p in str(path).split("\\") if p]
+        if len(parts) < 2:
+            raise MailtoolError(
+                f"Folder not found: {path}. Give a path like 'Inbox\\Alerts\\X' "
+                "to have it created"
+            )
+        current = self._get_root() or self.get_inbox().Parent
+        with _com_operation(f"create folder {path}"):
+            for part in parts:
+                child = _child_folder_by_name(current, part)
+                current = child if child is not None else current.Folders.Add(part)
+        return current, True
+
+    def create_rule(
+        self,
+        name,
+        from_addresses,
+        subject=(),
+        except_subject=(),
+        move_to=None,
+        delete=False,
+    ):
+        """
+        Create an enabled, server-side inbox rule and save it.
+
+        Conditions of different kinds combine with AND; the entries within one
+        (several addresses, several subject phrases) combine with OR. Each
+        subject phrase matches as a substring of the subject.
+
+        Args:
+            name: Rule name; must not already exist.
+            from_addresses: Sender address substrings (at least one).
+            subject: Subject phrases; the rule needs one of them.
+            except_subject: Subject phrases that exempt a message.
+            move_to: Folder name or path to move matches to. A missing
+                "\\"-separated path is created from the account root.
+            delete: Delete matches instead of moving them.
+
+        Returns:
+            The saved rule as a dict (see rule_to_dict), plus
+            "created_folder" when move_to had to be created.
+
+        Raises:
+            MailtoolError: On invalid arguments, an existing rule of that name,
+                or a failed save.
+        """
+        if not from_addresses:
+            raise MailtoolError("A rule needs at least one sender address")
+        if bool(move_to) == bool(delete):
+            raise MailtoolError("Give exactly one action: move_to or delete")
+
+        rules = self.get_rules()
+        if find_rule(rules, name) is not None:
+            raise MailtoolError(f"An inbox rule named '{name}' already exists")
+        folder, created_folder = (
+            self._ensure_folder(move_to) if move_to else (None, False)
+        )
+
+        with _com_operation(f"create inbox rule '{name}'"):
+            rule = rules.Create(name, OL_RULE_RECEIVE)
+            rule.Enabled = True
+            sender = rule.Conditions.SenderAddress
+            sender.Address = tuple(from_addresses)
+            sender.Enabled = True
+            if subject:
+                rule.Conditions.Subject.Text = tuple(subject)
+                rule.Conditions.Subject.Enabled = True
+            if except_subject:
+                rule.Exceptions.Subject.Text = tuple(except_subject)
+                rule.Exceptions.Subject.Enabled = True
+            if folder is not None:
+                move = rule.Actions.MoveToFolder
+                move.Enabled = True
+                set_com_ref(move, "Folder", folder)
+            else:
+                rule.Actions.Delete.Enabled = True
+
+        try:
+            rules.Save(False)  # ShowProgress
+        except Exception as e:
+            # Drop the unsaved rule so a retry in this process doesn't trip over it.
+            with contextlib.suppress(Exception):
+                rules.Remove(name)
+            raise MailtoolError(f"Saving inbox rule '{name}' failed: {e}") from e
+
+        # Read the rule back from a fresh collection: this is what Outlook kept,
+        # not the in-memory object (a dropped Folder only shows up this way).
+        saved = require_rule(self.get_rules(), name)
+        with _com_operation(f"read back inbox rule '{name}'"):
+            result = rule_to_dict(saved)
+        if created_folder:
+            result["created_folder"] = move_to
+        return result
+
+    def run_rule(self, name, folder="Inbox"):
+        """
+        Run a saved rule once over every message already in `folder`.
+
+        Returns:
+            {"name", "folder", "items_before", "items_after"}; the drop in the
+            count is how many messages the rule moved or deleted.
+
+        Raises:
+            MailtoolError: If the rule or folder doesn't exist, or the run fails.
+        """
+        rule = require_rule(self.get_rules(), name)
+        mail_folder, folder_name = self._resolve_folder(folder)
+        with _com_operation(f"run inbox rule '{name}'"):
+            before = mail_folder.Items.Count
+            # ShowProgress, Folder, IncludeSubfolders, RuleExecuteOption
+            rule.Execute(False, mail_folder, False, OL_RULE_EXECUTE_ALL_MESSAGES)
+            after = mail_folder.Items.Count
+        return {
+            "name": name,
+            "folder": folder_name,
+            "items_before": before,
+            "items_after": after,
+        }
+
+    def delete_rule(self, name):
+        """
+        Remove a rule and save.
+
+        Returns:
+            True. Failure raises instead of returning False.
+
+        Raises:
+            MailtoolError: If no rule has that name or the save fails.
+        """
+        rules = self.get_rules()
+        require_rule(rules, name)
+        with _com_operation(f"delete inbox rule '{name}'"):
+            rules.Remove(name)
+            rules.Save(False)  # ShowProgress
+            return True

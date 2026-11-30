@@ -59,6 +59,10 @@ upstream, so nothing here publishes.
   `interval_minutes` slots. Outlook's `FreeBusy` always answers for a fixed span from
   midnight of the start date (29 days on Exchange) and ignores the time of day, so the end
   is applied by trimming its answer; a range past the span raises.
+- **Inbox rules** are written through COM, not Exchange PowerShell. Object-valued rule
+  properties (`MoveToFolder.Folder`) must be set with `set_com_ref`: pywin32's plain
+  property put is silently dropped by Outlook, and `Rules.Save()` then rejects the whole
+  rule set with "invalid actions or conditions".
 - **Return values.** Failures raise `MailtoolError` (a `RuntimeError`), never an empty
   result or a `False` sentinel, because the consumers are unattended digests that read an
   empty list as "nothing new". Lists return `[]` only when nothing matches; a fetch by an

@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Inbox rules.** `mailtool rules list|create|run|delete` manages Outlook inbox rules over
+  COM, with no Exchange PowerShell sign-in. `create` takes a sender, subject phrases, and
+  except-subject phrases (different flags AND together; a repeated flag ORs, as in Outlook)
+  and either moves matches to a folder, creating a missing path, or deletes them. `run`
+  applies a saved rule to the mail already in a folder and reports the count before and
+  after. The bridge gains `list_rules`, `create_rule`, `run_rule`, and `delete_rule`.
+
 ### Changed
 
 - **BREAKING: failures raise instead of looking like empty results.** Bridge methods raise

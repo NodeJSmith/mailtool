@@ -24,12 +24,18 @@ mailtool email --id <entry_id>            # one email with body
 mailtool calendar --days 7                # upcoming events (recurrences expanded, capped)
 mailtool tasks                            # active tasks
 mailtool send --to a@example.com --subject Hi --body Hello
+mailtool rules create --name "Copy notices" --from Orion-Data-Copy-Hub@orion.com \
+  --subject "Large Copy Notice" --move-to 'Inbox\Alerts\CDCT'
+mailtool rules run --name "Copy notices"   # apply it to mail already in the Inbox
 mailtool --help                           # full command list
 ```
 
 Commands: `emails`, `email`, `send`, `reply`, `forward`, `mark`, `move`, `delete-email`,
 `calendar`, `edit-appt`, `delete-appt`, `freebusy`, `tasks`, `task`, `create-task`,
-`edit-task`, `delete-task`.
+`edit-task`, `delete-task`, `rules list|create|run|delete`.
+
+In `rules create`, different flags combine with AND, and a repeated flag (`--subject A
+--subject B`) matches either value, since Outlook rules can't require two subject phrases.
 
 Each event `calendar` lists has an `entry_id` that targets just that event. For a recurring
 meeting that's one occurrence (`<series id>@<start>`), and `series_id` names the whole
