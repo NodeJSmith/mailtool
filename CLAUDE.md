@@ -41,6 +41,10 @@ upstream, so nothing here publishes.
 - **Filters.** `Items.Restrict` speaks Jet, which has no LIKE. Filters containing LIKE are
   translated to DASL (`@SQL=`) through a verified field map in `bridge.py`.
 - **Free/busy** takes an email address directly and defaults to the current user.
+- **Inbox rules** are written through COM, not Exchange PowerShell. Object-valued rule
+  properties (`MoveToFolder.Folder`) must be set with `set_com_ref`: pywin32's plain
+  property put is silently dropped by Outlook, and `Rules.Save()` then rejects the whole
+  rule set with "invalid actions or conditions".
 - **Return values.** Failures raise `MailtoolError` (a `RuntimeError`), never an empty
   result or a `False` sentinel, because the consumers are unattended digests that read an
   empty list as "nothing new". Lists return `[]` only when nothing matches; a fetch by an

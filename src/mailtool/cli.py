@@ -296,6 +296,49 @@ def main() -> None:
     )
     setacc_parser.add_argument("--name", required=True, help="Account name or email")
 
+    # Inbox rules
+    rules_parser = subparsers.add_parser("rules", help="List and manage inbox rules")
+    rules_sub = rules_parser.add_subparsers(dest="rules_command", required=True)
+    rules_sub.add_parser("list", help="List inbox rules in execution order")
+    rule_create = rules_sub.add_parser(
+        "create",
+        help="Create an enabled server-side rule",
+        description=(
+            "Different conditions combine with AND; repeated values of one flag "
+            "combine with OR (Outlook can't require two subject phrases at once)."
+        ),
+    )
+    rule_create.add_argument("--name", required=True, help="Rule name (must be new)")
+    rule_create.add_argument(
+        "--from",
+        dest="from_addresses",
+        action="append",
+        required=True,
+        help="Sender address text to match (repeatable, OR)",
+    )
+    rule_create.add_argument(
+        "--subject", action="append", default=[], help="Subject phrase (repeatable, OR)"
+    )
+    rule_create.add_argument(
+        "--except-subject",
+        action="append",
+        default=[],
+        help="Subject phrase that exempts a message (repeatable)",
+    )
+    rule_action = rule_create.add_mutually_exclusive_group(required=True)
+    rule_action.add_argument(
+        "--move-to",
+        help="Folder name or path (e.g. 'Inbox\\Alerts\\CDCT'); a missing path is created",
+    )
+    rule_action.add_argument("--delete", action="store_true", help="Delete matches")
+    rule_run = rules_sub.add_parser(
+        "run", help="Run a saved rule over the mail already in a folder"
+    )
+    rule_run.add_argument("--name", required=True, help="Rule name")
+    rule_run.add_argument("--folder", default="Inbox", help="Folder (default: Inbox)")
+    rule_delete = rules_sub.add_parser("delete", help="Delete a rule")
+    rule_delete.add_argument("--name", required=True, help="Rule name")
+
     # Get task command
     get_task_parser = subparsers.add_parser("task", help="Get task details")
     get_task_parser.add_argument("--id", required=True, help="Task entry ID")
@@ -553,6 +596,34 @@ def run_command(bridge: OutlookBridge, args: argparse.Namespace) -> None:
     elif args.command == "delete-task":
         bridge.delete_task(args.id)
         print(json.dumps({"status": "success", "message": "Task deleted"}))
+
+    elif args.command == "rules":
+        run_rules_command(bridge, args)
+
+
+def run_rules_command(bridge: OutlookBridge, args: argparse.Namespace) -> None:
+    """Run a `rules` subcommand and print its JSON result."""
+    if args.rules_command == "list":
+        print(json.dumps(bridge.list_rules(), indent=2))
+    elif args.rules_command == "create":
+        rule = bridge.create_rule(
+            args.name,
+            args.from_addresses,
+            subject=args.subject,
+            except_subject=args.except_subject,
+            move_to=args.move_to,
+            delete=args.delete,
+        )
+        print(json.dumps({"status": "success", "rule": rule}, indent=2))
+    elif args.rules_command == "run":
+        print(
+            json.dumps({"status": "success", **bridge.run_rule(args.name, args.folder)})
+        )
+    elif args.rules_command == "delete":
+        bridge.delete_rule(args.name)
+        print(
+            json.dumps({"status": "success", "message": f"Rule '{args.name}' deleted"})
+        )
 
 
 if __name__ == "__main__":
