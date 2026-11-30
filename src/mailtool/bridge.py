@@ -22,8 +22,10 @@ import os
 import re
 import sys
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
+
+from whenever import SYSTEM_TZ, Date, PlainDateTime, Time, ZonedDateTime
 
 try:
     import win32com.client
@@ -50,6 +52,10 @@ COM_ATTR_ERRORS: tuple[type[BaseException], ...] = (
 # Regex used to salvage an SMTP address out of a raw Exchange DN or display string
 # when both GetExchangeUser() and the PropertyAccessor lookup fail.
 _SMTP_REGEX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+# PR_SMTP_ADDRESS on an AddressEntry: the SMTP address when GetExchangeUser()
+# returns None, as it can in cached Exchange mode.
+PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001F"
 
 # Outlook OlMeetingStatus enum. There is no 2, and an invite received from
 # someone else is 3, not "cancelled": cancellations are 5 and 7.
@@ -96,6 +102,49 @@ DISPATCH_PROPERTYPUTREF = 8
 # - E_INVALIDARG (0x80070057): what a live Outlook raises for a string that isn't
 #   a well-formed EntryID at all, such as "invalid_id_12345".
 NOT_FOUND_HRESULTS = frozenset({-2147221233, -2147221241, -2147024809})
+
+# What RecurrencePattern.GetOccurrence raises when no occurrence starts at the
+# requested time (a deleted occurrence, or a time the series never had): E_FAIL
+# inside DISP_E_EXCEPTION. Only checked around GetOccurrence, after the series
+# itself was found, because E_FAIL elsewhere is a real failure.
+GET_OCCURRENCE_MISSING_HRESULT = -2147467259
+
+# Outlook OlRecurrenceState values.
+OL_APPT_NOT_RECURRING = 0
+OL_APPT_MASTER = 1
+OL_APPT_OCCURRENCE = 2
+OL_APPT_EXCEPTION = 3
+
+# Every occurrence of a recurring meeting carries the series' EntryID, so an
+# EntryID alone can only address the whole series. mailtool addresses one
+# occurrence as "<series EntryID>@<start>", with the start as Outlook reports
+# it. EntryIDs are hex, so "@" can't occur in one.
+OCCURRENCE_ID_SEPARATOR = "@"
+
+# whenever format patterns. Times in and out of mailtool are local wall clock,
+# the same time Outlook shows.
+WALL_CLOCK_PATTERN = "YYYY-MM-DD HH:mm:ss"
+DATE_PATTERN = "YYYY-MM-DD"
+# The start inside an occurrence id.
+OCCURRENCE_START_PATTERN = "YYYYMMDD'T'HHmmss"
+# Calendar Restrict filters compare to the minute.
+DASL_DATETIME_PATTERN = "YYYY-MM-DD HH:mm"
+
+# The time fields of a COM date value: lowercase on a stdlib datetime (what
+# pywin32 returns), capitalised on older pywintypes Time objects.
+COM_TIME_FIELDS = ("year", "month", "day", "hour", "minute", "second")
+
+# Recipient.FreeBusy with complete_format=True: one digit per slot. The keys
+# are characters of that string, not ints.
+FREE_BUSY_STATUS_LABELS = {
+    "1": "Tentative",
+    "2": "Busy",
+    "3": "Out of Office",
+    "4": "Working Elsewhere",
+}
+FREE_SLOT = "0"
+DEFAULT_FREE_BUSY_INTERVAL_MINUTES = 30
+MINUTES_PER_DAY = 24 * 60
 
 # Outlook OlResponseStatus enum.
 RESPONSE_STATUS_LABELS = {
@@ -359,18 +408,152 @@ def _find_folder_by_name(
     return None
 
 
-def _is_not_found_error(error):
-    """True if a COM error says no item has the requested EntryID.
+def _com_error_codes(error):
+    """The error's own hresult plus the real Outlook code, when there is one.
 
     pywin32 reports Outlook's errors as DISP_E_EXCEPTION (-2147352567) with the
-    real code in excepinfo[5], so both that and the error's own hresult are
-    checked.
+    real code in excepinfo[5].
     """
     codes = {getattr(error, "hresult", None)}
     excepinfo = getattr(error, "excepinfo", None)
     if excepinfo is not None and len(excepinfo) > 5:
         codes.add(excepinfo[5])
-    return bool(codes & NOT_FOUND_HRESULTS)
+    return codes
+
+
+def _is_not_found_error(error):
+    """True if a COM error says no item has the requested EntryID."""
+    return bool(_com_error_codes(error) & NOT_FOUND_HRESULTS)
+
+
+def occurrence_id(series_id: str, start: PlainDateTime) -> str:
+    """The id of the occurrence of series `series_id` that starts at `start`."""
+    return (
+        f"{series_id}{OCCURRENCE_ID_SEPARATOR}{start.format(OCCURRENCE_START_PATTERN)}"
+    )
+
+
+def to_outlook(wall: PlainDateTime) -> datetime:
+    """Convert a local wall-clock time into the value an Outlook COM call takes.
+
+    Outlook reads a time as local wall clock, but pywin32 shifts a naive
+    datetime from local time to UTC on the way in, so the value comes out
+    off by the UTC offset. Handing pywin32 the wall-clock time labelled UTC
+    makes it pass through unchanged (verified against live Outlook).
+    """
+    return wall.assume_utc().to_stdlib()
+
+
+def date_to_outlook(day: Date) -> datetime:
+    """A date for an Outlook COM call, as midnight local wall clock.
+
+    Midnight is safe: to_outlook passes the wall-clock time through unchanged,
+    so the date can't slip across a day boundary.
+    """
+    return to_outlook(day.at(Time(0, 0)))
+
+
+def from_outlook(value) -> PlainDateTime | None:
+    """Read an Outlook COM time as local wall clock, or None if unreadable.
+
+    Outlook returns local wall-clock time, which pywin32 labels with a UTC
+    tzinfo; reading only the fields drops the label.
+    """
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        names = COM_TIME_FIELDS
+    else:
+        names = tuple(name.capitalize() for name in COM_TIME_FIELDS)
+    try:
+        return PlainDateTime(*(getattr(value, name) for name in names))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def format_outlook_time(value):
+    """Output string for an Outlook COM time: "YYYY-MM-DD HH:MM:SS", or None."""
+    wall = from_outlook(value)
+    return wall.format(WALL_CLOCK_PATTERN) if wall else None
+
+
+def format_outlook_date(value):
+    """Output string for the date of an Outlook COM time: "YYYY-MM-DD", or None."""
+    wall = from_outlook(value)
+    return wall.date().format(DATE_PATTERN) if wall else None
+
+
+def parse_wall_clock(text) -> PlainDateTime:
+    """Parse a "YYYY-MM-DD HH:MM:SS" local wall-clock time (raises ValueError)."""
+    return PlainDateTime.parse(text, pattern=WALL_CLOCK_PATTERN)
+
+
+def parse_date(value) -> Date:
+    """A "YYYY-MM-DD" string parsed into a Date (raises ValueError).
+
+    A Date passes through, for library callers of get_free_busy.
+    """
+    if isinstance(value, Date):
+        return value
+    return Date.parse(value, pattern=DATE_PATTERN)
+
+
+def now_wall_clock() -> PlainDateTime:
+    """The current local wall-clock time, to compare with Outlook's times."""
+    return ZonedDateTime.now(SYSTEM_TZ).to_plain()
+
+
+def free_busy_blocks(
+    slots: str, start: PlainDateTime, interval_minutes: int
+) -> list[dict]:
+    """Merge Outlook's free/busy digits into {start, end, status} blocks.
+
+    `slots` has one digit per `interval_minutes` from `start`; free slots are
+    left out, so free time is the gaps between blocks.
+    """
+
+    def slot_time(index):
+        # Slot N is N intervals of wall-clock time after start: Outlook gives
+        # every day the same number of slots, DST days included, so a slot's
+        # time is plain wall-clock arithmetic rather than elapsed time.
+        return start.add(
+            minutes=index * interval_minutes, naive_arithmetic_ok=True
+        ).format(WALL_CLOCK_PATTERN)
+
+    blocks = []
+    # Slots run_start..index-1 all have run_status; a run ends when the digit
+    # changes. The appended free slot ends a run that reaches the window's end.
+    run_start, run_status = 0, FREE_SLOT
+    for index, digit in enumerate(slots + FREE_SLOT):
+        if digit == run_status:
+            continue
+        if run_status != FREE_SLOT:
+            blocks.append(
+                {
+                    "start": slot_time(run_start),
+                    "end": slot_time(index),
+                    "status": FREE_BUSY_STATUS_LABELS.get(
+                        run_status, f"Unknown ({run_status})"
+                    ),
+                }
+            )
+        run_start, run_status = index, digit
+    return blocks
+
+
+def split_appointment_id(entry_id):
+    """Split an appointment id into (EntryID, occurrence start or None).
+
+    A plain EntryID has no start. A suffix that doesn't parse as a start leaves
+    the whole string as the EntryID, so it fails the lookup like any bad id.
+    """
+    series_id, sep, start = entry_id.partition(OCCURRENCE_ID_SEPARATOR)
+    if not sep:
+        return entry_id, None
+    try:
+        return series_id, PlainDateTime.parse(start, pattern=OCCURRENCE_START_PATTERN)
+    except ValueError:
+        return entry_id, None
 
 
 class MailtoolError(RuntimeError):
@@ -646,6 +829,74 @@ class OutlookBridge:
         if item is None:
             raise MailtoolError(f"{kind} not found: {entry_id}")
         return item
+
+    def get_appointment_item(self, entry_id):
+        """Resolve an appointment id to its AppointmentItem, or None if missing.
+
+        `entry_id` is a plain EntryID (a single appointment, or a whole
+        recurring series) or an occurrence id from list_calendar_events, which
+        resolves to just that occurrence.
+        """
+        item_id, start = split_appointment_id(entry_id)
+        item = self.get_item_of_class(item_id, OL_APPOINTMENT)
+        if item is None or start is None:
+            return item
+        with _com_operation(f"look up occurrence {entry_id}"):
+            # GetRecurrencePattern on a single appointment would start turning
+            # it into a series, so check first.
+            if not item.IsRecurring:
+                return None
+            pattern = item.GetRecurrencePattern()
+            try:
+                return pattern.GetOccurrence(to_outlook(start))
+            except Exception as e:
+                if GET_OCCURRENCE_MISSING_HRESULT in _com_error_codes(e):
+                    return None
+                raise
+
+    def require_appointment(self, entry_id, kind, series):
+        """Resolve `entry_id` for a mutator: the item to change, or raise.
+
+        A recurring series is changed only when `series` is True, so a series
+        id can't change every occurrence by accident. With `series`, an
+        occurrence id also resolves to its whole series.
+        """
+        item = self.get_appointment_item(entry_id)
+        if item is None:
+            raise MailtoolError(f"{kind} not found: {entry_id}")
+        with _com_operation(f"read the recurrence of {entry_id}"):
+            state = item.RecurrenceState
+        if state == OL_APPT_MASTER and not series:
+            raise MailtoolError(
+                f"{entry_id} is a recurring series, so this would change every "
+                "occurrence. Use one occurrence's entry_id from `mailtool calendar`, "
+                "or pass --series to change the whole series."
+            )
+        if series and state in (OL_APPT_OCCURRENCE, OL_APPT_EXCEPTION):
+            # An occurrence id's EntryID part is the series' own EntryID.
+            series_id, _ = split_appointment_id(entry_id)
+            return self._require_item(series_id, kind, OL_APPOINTMENT)
+        return item
+
+    def appointment_ids(self, item):
+        """(entry_id, series_id) for an appointment.
+
+        entry_id addresses exactly this item: an occurrence id for one
+        occurrence of a series. series_id is the series' EntryID for anything
+        recurring, None otherwise.
+        """
+        entry_id = item.EntryID
+        state = item.RecurrenceState
+        if state in (OL_APPT_OCCURRENCE, OL_APPT_EXCEPTION):
+            start = from_outlook(item.Start)
+            if start is None:
+                raise MailtoolError(
+                    f"Can't read the start of an occurrence of {entry_id}"
+                )
+            return occurrence_id(entry_id, start), entry_id
+        if state == OL_APPT_MASTER:
+            return entry_id, entry_id
+        return entry_id, None
 
     def get_inbox(self):
         """Get the inbox folder.
@@ -952,29 +1203,6 @@ class OutlookBridge:
             return self._safe_get_attr(mail_item, "SenderEmailAddress", "") or ""
 
     @staticmethod
-    def _format_com_datetime(value):
-        """Format a COM/pywintypes datetime to 'YYYY-MM-DD HH:MM:SS' or None.
-
-        Handles both real datetime objects (strftime) and pywintypes Time objects
-        (which expose Year/Month/.../Second properties).
-        """
-        if not value:
-            return None
-        try:
-            if isinstance(value, datetime):
-                return value.strftime("%Y-%m-%d %H:%M:%S")
-            return datetime(
-                value.Year,
-                value.Month,
-                value.Day,
-                value.Hour,
-                value.Minute,
-                value.Second,
-            ).strftime("%Y-%m-%d %H:%M:%S")
-        except Exception:
-            return None
-
-    @staticmethod
     def _attachment_count(item):
         """Return the number of attachments on a COM item.
 
@@ -1066,10 +1294,10 @@ class OutlookBridge:
             "subject": self._safe_get_attr(item, "Subject", "") or "",
             "sender": self.resolve_smtp_address(item),
             "sender_name": self._safe_get_attr(item, "SenderName", "") or "",
-            "received_time": self._format_com_datetime(
+            "received_time": format_outlook_time(
                 self._safe_get_attr(item, "ReceivedTime")
             ),
-            "sent_time": self._format_com_datetime(self._safe_get_attr(item, "SentOn")),
+            "sent_time": format_outlook_time(self._safe_get_attr(item, "SentOn")),
             "unread": bool(self._safe_get_attr(item, "Unread", False)),
             "has_attachments": self._attachment_count(item) > 0,
             "message_class": message_class,
@@ -1208,36 +1436,6 @@ class OutlookBridge:
         return results
 
     @staticmethod
-    def _to_naive_datetime(value):
-        """
-        Normalize a COM/pywintypes datetime (or a datetime-like with
-        capitalized components) to a naive Python datetime.
-
-        Returns None when the value cannot be normalized.
-        """
-        try:
-            if isinstance(value, datetime):
-                # drop tzinfo if present so we can compare with datetime.now()
-                return datetime(
-                    value.year,
-                    value.month,
-                    value.day,
-                    value.hour,
-                    value.minute,
-                    value.second,
-                )
-            return datetime(
-                value.Year,
-                value.Month,
-                value.Day,
-                value.Hour,
-                value.Minute,
-                value.Second,
-            )
-        except Exception:
-            return None
-
-    @staticmethod
     def _calendar_range_filter(start_dt, end_dt):
         """
         Build the combined DASL filter for appointments overlapping
@@ -1257,9 +1455,9 @@ class OutlookBridge:
             'AND "http://schemas.microsoft.com/mapi/proptag/0x001A001F" '
             "< 'IPM.Appointment{') "
             'AND ("urn:schemas:calendar:dtstart" <= '
-            f"'{end_dt.strftime('%Y-%m-%d %H:%M')}') "
+            f"'{end_dt.format(DASL_DATETIME_PATTERN)}') "
             'AND ("urn:schemas:calendar:dtend" >= '
-            f"'{start_dt.strftime('%Y-%m-%d %H:%M')}')"
+            f"'{start_dt.format(DASL_DATETIME_PATTERN)}')"
         )
 
     def list_calendar_events(self, days=7, all_events=False):
@@ -1298,12 +1496,12 @@ class OutlookBridge:
         items.Sort("[Start]")  # ascending, required for recurrence expansion
         items.IncludeRecurrences = True
 
-        start_dt = datetime.now()
+        start_dt = now_wall_clock()
         if all_events:
-            end_dt = start_dt + timedelta(days=CALENDAR_ALL_EVENTS_MAX_DAYS)
+            end_dt = start_dt.add(days=CALENDAR_ALL_EVENTS_MAX_DAYS)
         else:
             days = max(1, min(days, CALENDAR_ALL_EVENTS_MAX_DAYS))
-            end_dt = start_dt + timedelta(days=days)
+            end_dt = start_dt.add(days=days)
 
         # Single COM-level Restrict: appointments only + overlap window.
         # This is also what prevents the "Calendar Bomb" (infinite recurring
@@ -1325,19 +1523,16 @@ class OutlookBridge:
                 start = self._safe_get_attr(item, "Start")
                 end = self._safe_get_attr(item, "End")
 
-                # Skip if no start time
-                if not start:
-                    continue
-
                 # Python-level overlap re-check (defence in depth; the COM
                 # filter above should already have scoped correctly).
-                start_n = self._to_naive_datetime(start)
-                end_n = self._to_naive_datetime(end)
-                if start_n is None:
+                start_wall = from_outlook(start)
+                end_wall = from_outlook(end)
+                if start_wall is None:
+                    _warn_skipped("a calendar item with no readable start", start)
                     continue
-                if start_n > end_dt:
+                if start_wall > end_dt:
                     continue
-                if end_n is not None and end_n < start_dt:
+                if end_wall is not None and end_wall < start_dt:
                     continue
 
                 # Get attendees (safe access)
@@ -1348,12 +1543,14 @@ class OutlookBridge:
                 response_status = self._safe_get_attr(item, "ResponseStatus")
 
                 meeting_status = self._safe_get_attr(item, "MeetingStatus")
+                entry_id, series_id = self.appointment_ids(item)
 
                 event = {
-                    "entry_id": self._safe_get_attr(item, "EntryID", ""),
+                    "entry_id": entry_id,
+                    "series_id": series_id,
                     "subject": self._safe_get_attr(item, "Subject", "(No Subject)"),
-                    "start": start.strftime("%Y-%m-%d %H:%M:%S") if start else None,
-                    "end": end.strftime("%Y-%m-%d %H:%M:%S") if end else None,
+                    "start": start_wall.format(WALL_CLOCK_PATTERN),
+                    "end": end_wall.format(WALL_CLOCK_PATTERN) if end_wall else None,
                     "location": self._safe_get_attr(item, "Location", ""),
                     "organizer": self._safe_get_attr(item, "Organizer"),
                     "all_day": self._safe_get_attr(item, "AllDayEvent", False),
@@ -1652,8 +1849,8 @@ class OutlookBridge:
             else:
                 appointment = self.outlook.CreateItem(1)  # 1 = olAppointmentItem
             appointment.Subject = subject
-            appointment.Start = datetime.strptime(start, "%Y-%m-%d %H:%M:%S")
-            appointment.End = datetime.strptime(end, "%Y-%m-%d %H:%M:%S")
+            appointment.Start = to_outlook(parse_wall_clock(start))
+            appointment.End = to_outlook(parse_wall_clock(end))
             appointment.Location = location
             appointment.Body = body
             appointment.AllDayEvent = all_day
@@ -1674,12 +1871,16 @@ class OutlookBridge:
         end=None,
         location=None,
         body=None,
+        series=False,
     ):
         """
         Edit an existing appointment
 
+        Moving an occurrence changes its entry_id, since the id holds its start.
+
         Args:
-            entry_id: Appointment entry ID
+            entry_id: Appointment entry ID, or an occurrence id from
+                list_calendar_events to edit just that occurrence
             required_attendees: Comma-separated list of required attendees
             optional_attendees: Comma-separated list of optional attendees
             subject: New subject (optional)
@@ -1687,14 +1888,16 @@ class OutlookBridge:
             end: New end time (optional)
             location: New location (optional)
             body: New body (optional)
+            series: Required to edit a whole recurring series
 
         Returns:
             True. Failure raises instead of returning False.
 
         Raises:
-            MailtoolError: If the appointment doesn't exist or can't be saved.
+            MailtoolError: If the appointment doesn't exist, is a series and
+                `series` is False, or can't be saved.
         """
-        item = self._require_item(entry_id, "Appointment", OL_APPOINTMENT)
+        item = self.require_appointment(entry_id, "Appointment", series)
         with _com_operation("edit appointment"):
             if required_attendees:
                 item.RequiredAttendees = required_attendees
@@ -1703,9 +1906,9 @@ class OutlookBridge:
             if subject:
                 item.Subject = subject
             if start:
-                item.Start = datetime.strptime(start, "%Y-%m-%d %H:%M:%S")
+                item.Start = to_outlook(parse_wall_clock(start))
             if end:
-                item.End = datetime.strptime(end, "%Y-%m-%d %H:%M:%S")
+                item.End = to_outlook(parse_wall_clock(end))
             if location is not None:
                 item.Location = location
             if body is not None:
@@ -1718,7 +1921,8 @@ class OutlookBridge:
         Get full appointment details by entry ID (O(1) direct access)
 
         Args:
-            entry_id: Appointment entry ID
+            entry_id: Appointment entry ID, or an occurrence id from
+                list_calendar_events
 
         Returns:
             Appointment dictionary with full details, or None if not found
@@ -1726,9 +1930,10 @@ class OutlookBridge:
         Raises:
             MailtoolError: If the appointment exists but can't be read.
         """
-        item = self.get_item_of_class(entry_id, OL_APPOINTMENT)
+        item = self.get_appointment_item(entry_id)
         if item:
             with _com_operation("read appointment"):
+                item_entry_id, series_id = self.appointment_ids(item)
                 required_attendees = (
                     item.RequiredAttendees if hasattr(item, "RequiredAttendees") else ""
                 )
@@ -1739,16 +1944,13 @@ class OutlookBridge:
                 meeting_status = self._safe_get_attr(item, "MeetingStatus")
 
                 return {
-                    "entry_id": item.EntryID,
+                    "entry_id": item_entry_id,
+                    "series_id": series_id,
                     "subject": item.Subject
                     if hasattr(item, "Subject")
                     else "(No Subject)",
-                    "start": item.Start.strftime("%Y-%m-%d %H:%M:%S")
-                    if hasattr(item, "Start") and item.Start
-                    else None,
-                    "end": item.End.strftime("%Y-%m-%d %H:%M:%S")
-                    if hasattr(item, "End") and item.End
-                    else None,
+                    "start": format_outlook_time(getattr(item, "Start", None)),
+                    "end": format_outlook_time(getattr(item, "End", None)),
                     "location": item.Location if hasattr(item, "Location") else "",
                     "organizer": item.Organizer if hasattr(item, "Organizer") else None,
                     "body": item.Body if hasattr(item, "Body") else "",
@@ -1769,13 +1971,15 @@ class OutlookBridge:
                 }
         return None
 
-    def respond_to_meeting(self, entry_id, response):
+    def respond_to_meeting(self, entry_id, response, series=False):
         """
         Respond to a meeting invitation (O(1) direct access)
 
         Args:
-            entry_id: Appointment entry ID
+            entry_id: Appointment entry ID, or an occurrence id from
+                list_calendar_events to respond to just that occurrence
             response: Response - "accept", "decline", "tentative"
+            series: Required to respond to a whole recurring series
 
         Returns:
             True. Failure raises instead of returning False.
@@ -1794,26 +1998,29 @@ class OutlookBridge:
                 f"Unknown meeting response '{response}' "
                 f"(expected one of: {', '.join(response_map)})"
             )
-        item = self._require_item(entry_id, "Meeting", OL_APPOINTMENT)
+        item = self.require_appointment(entry_id, "Meeting", series)
         with _com_operation("respond to meeting"):
             item.Response(response_map[response.lower()])
             item.Send()
             return True
 
-    def delete_appointment(self, entry_id):
+    def delete_appointment(self, entry_id, series=False):
         """
         Delete an appointment (O(1) direct access)
 
         Args:
-            entry_id: Appointment entry ID
+            entry_id: Appointment entry ID, or an occurrence id from
+                list_calendar_events to delete just that occurrence
+            series: Required to delete a whole recurring series
 
         Returns:
             True. Failure raises instead of returning False.
 
         Raises:
-            MailtoolError: If the appointment doesn't exist or can't be deleted.
+            MailtoolError: If the appointment doesn't exist, is a series and
+                `series` is False, or can't be deleted.
         """
-        item = self._require_item(entry_id, "Appointment", OL_APPOINTMENT)
+        item = self.require_appointment(entry_id, "Appointment", series)
         with _com_operation("delete appointment"):
             item.Delete()
             return True
@@ -1855,9 +2062,7 @@ class OutlookBridge:
                     if hasattr(item, "Subject")
                     else "(No Subject)",
                     "body": item.Body if hasattr(item, "Body") else "",
-                    "due_date": item.DueDate.strftime("%Y-%m-%d")
-                    if hasattr(item, "DueDate") and item.DueDate
-                    else None,
+                    "due_date": format_outlook_date(getattr(item, "DueDate", None)),
                     "status": item.Status if hasattr(item, "Status") else None,
                     "priority": item.Importance
                     if hasattr(item, "Importance")
@@ -1915,10 +2120,7 @@ class OutlookBridge:
             task.Subject = subject
             task.Body = body
             if due_date:
-                # Use noon to avoid timezone boundary issues
-                task.DueDate = datetime.strptime(
-                    f"{due_date} 12:00:00", "%Y-%m-%d %H:%M:%S"
-                )
+                task.DueDate = date_to_outlook(parse_date(due_date))
             task.Importance = importance
             task.Save()
             return task.EntryID
@@ -1945,9 +2147,7 @@ class OutlookBridge:
                     if hasattr(item, "Subject")
                     else "(No Subject)",
                     "body": item.Body if hasattr(item, "Body") else "",
-                    "due_date": item.DueDate.strftime("%Y-%m-%d")
-                    if hasattr(item, "DueDate") and item.DueDate
-                    else None,
+                    "due_date": format_outlook_date(getattr(item, "DueDate", None)),
                     "status": item.Status if hasattr(item, "Status") else None,
                     "priority": item.Importance
                     if hasattr(item, "Importance")
@@ -1994,10 +2194,7 @@ class OutlookBridge:
             if body is not None:
                 item.Body = body
             if due_date:
-                # Use noon to avoid timezone boundary issues
-                item.DueDate = datetime.strptime(
-                    f"{due_date} 12:00:00", "%Y-%m-%d %H:%M:%S"
-                )
+                item.DueDate = date_to_outlook(parse_date(due_date))
             if importance is not None:
                 item.Importance = importance
             if percent_complete is not None:
@@ -2235,26 +2432,55 @@ class OutlookBridge:
                 "unread": int(unread),
             }
 
+    def current_user_smtp_address(self):
+        """The signed-in user's SMTP address. CurrentUser.Address is an
+        Exchange DN (/o=ExchangeLabs/...) on Exchange accounts."""
+        user = self.namespace.CurrentUser
+        entry = user.AddressEntry
+        if entry.Type != "EX":
+            return user.Address
+        exchange_user = entry.GetExchangeUser()
+        if exchange_user is not None:
+            return exchange_user.PrimarySmtpAddress
+        return entry.PropertyAccessor.GetProperty(PR_SMTP_ADDRESS) or user.Address
+
     def get_free_busy(
-        self, email_address=None, start_date=None, end_date=None, entry_id=None
+        self,
+        email_address=None,
+        start_date=None,
+        end_date=None,
+        entry_id=None,
+        interval_minutes=DEFAULT_FREE_BUSY_INTERVAL_MINUTES,
     ):
         """
-        Get free/busy status for an email address
+        Get the busy blocks for an email address from start_date through end_date
 
         Args:
             email_address: Email address to check (optional, defaults to current user)
-            start_date: Start date (YYYY-MM-DD) or datetime object (optional, defaults to today)
-            end_date: End date (YYYY-MM-DD) or datetime object (optional, defaults to start + 1 day)
+            start_date: First day ("YYYY-MM-DD" or whenever Date; defaults to today)
+            end_date: Last day, inclusive ("YYYY-MM-DD" or whenever Date; defaults
+                to start_date). Outlook only returns free/busy for a fixed span
+                from the start date (29 days on Exchange); a longer range raises
+                with the actual span.
             entry_id: DEPRECATED - Appointment entry ID (legacy, use email_address instead)
+            interval_minutes: Slot size; must divide a day evenly
 
         Returns:
-            Dictionary with free/busy information. An address Outlook can't
+            Dictionary whose "busy" list holds {start, end, status} blocks in
+            local wall clock; free time is the gaps. An address Outlook can't
             resolve is a normal answer, not a failure: the dict has
             resolved=False and an "error" description.
 
         Raises:
-            MailtoolError: If the COM calls fail or a date can't be parsed.
+            MailtoolError: If the COM calls fail, a date can't be parsed, the
+                window is empty or longer than Outlook returns, or the
+                interval doesn't divide a day.
         """
+        if interval_minutes <= 0 or MINUTES_PER_DAY % interval_minutes:
+            raise MailtoolError(
+                "Free/busy interval must divide a day evenly (e.g. 15, 30, 60), "
+                f"got {interval_minutes}"
+            )
         with _com_operation("get free/busy"):
             # Handle legacy entry_id parameter (extract first required attendee)
             if entry_id and not email_address:
@@ -2265,42 +2491,56 @@ class OutlookBridge:
                     attendees = item.RequiredAttendees.split(";")
                     if attendees:
                         email_address = attendees[0].strip()
+                if not email_address:
+                    raise MailtoolError(f"Item {entry_id} has no required attendees")
 
-            # Default to current user if no email provided
             if not email_address:
-                email_address = self.namespace.CurrentUser.Address
+                email_address = self.current_user_smtp_address()
 
             # Default to today if no dates provided
-            if not start_date:
-                start_date = datetime.now()
-            elif isinstance(start_date, str):
-                start_date = datetime.strptime(start_date, "%Y-%m-%d")
-
-            if not end_date:
-                end_date = start_date + timedelta(days=1)
-            elif isinstance(end_date, str):
-                end_date = datetime.strptime(end_date, "%Y-%m-%d")
+            start_date = (
+                parse_date(start_date) if start_date else now_wall_clock().date()
+            )
+            end_date = parse_date(end_date) if end_date else start_date
+            if end_date < start_date:
+                raise MailtoolError("Free/busy end_date can't be before start_date")
+            days_requested = int(start_date.until(end_date, total="days")) + 1
 
             # Create recipient and get free/busy
             recipient = self.namespace.CreateRecipient(email_address)
             if recipient.Resolve():
-                # FreeBusy returns a string with time slots and status
-                # 0=Free, 1=Tentative, 2=Busy, 3=Out of Office, 4=Working Elsewhere
-                freebusy = recipient.FreeBusy(
-                    start_date, 60 * 24
-                )  # 1440 minutes = 1 day
+                # One digit per slot from midnight of start_date, for a span
+                # Outlook picks; complete_format=True distinguishes busy,
+                # tentative, out of office and working elsewhere.
+                slots = recipient.FreeBusy(
+                    date_to_outlook(start_date), interval_minutes, True
+                )
+                if not slots:
+                    raise MailtoolError(
+                        f"Outlook returned no free/busy data for {email_address}"
+                    )
+                slots_per_day = MINUTES_PER_DAY // interval_minutes
+                wanted = days_requested * slots_per_day
+                if len(slots) < wanted:
+                    raise MailtoolError(
+                        f"Outlook returns free/busy for {len(slots) // slots_per_day} "
+                        "days from the start date; ask for an end_date within that"
+                    )
                 return {
                     "email": email_address,
-                    "start_date": start_date.strftime("%Y-%m-%d"),
-                    "end_date": end_date.strftime("%Y-%m-%d"),
-                    "free_busy": freebusy,
+                    "start_date": start_date.format(DATE_PATTERN),
+                    "end_date": end_date.format(DATE_PATTERN),
+                    "interval_minutes": interval_minutes,
+                    "busy": free_busy_blocks(
+                        slots[:wanted], start_date.at(Time(0, 0)), interval_minutes
+                    ),
                     "resolved": True,
                 }
             else:
                 return {
                     "email": email_address,
-                    "start_date": start_date.strftime("%Y-%m-%d"),
-                    "end_date": end_date.strftime("%Y-%m-%d"),
+                    "start_date": start_date.format(DATE_PATTERN),
+                    "end_date": end_date.format(DATE_PATTERN),
                     "error": "Could not resolve email address",
                     "resolved": False,
                 }

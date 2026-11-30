@@ -37,6 +37,11 @@ Commands: `emails`, `email`, `send`, `reply`, `forward`, `mark`, `move`, `delete
 In `rules create`, different flags combine with AND, and a repeated flag (`--subject A
 --subject B`) matches either value, since Outlook rules can't require two subject phrases.
 
+Each event `calendar` lists has an `entry_id` that targets just that event. For a recurring
+meeting that's one occurrence (`<series id>@<start>`), and `series_id` names the whole
+series. `edit-appt`, `delete-appt` and `respond` change one occurrence by default; changing
+a whole series takes `--series`, and passing a series id without it is an error.
+
 As a library:
 
 ```python

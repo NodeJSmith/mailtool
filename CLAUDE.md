@@ -38,9 +38,27 @@ upstream, so nothing here publishes.
   then applies a COM-level `Restrict` before Python iterates. `all_events` is capped to a
   one-year horizon (`CALENDAR_ALL_EVENTS_MAX_DAYS`), because an unbounded scan expands
   recurring series forever and blocks Outlook's single-threaded COM apartment.
+- **Occurrence ids.** Outlook gives every occurrence of a recurring meeting the series'
+  EntryID, so an EntryID alone can only address the series. Listings return
+  `<EntryID>@<start>` for an occurrence (`occurrence_id`), resolved with
+  `GetRecurrencePattern().GetOccurrence(start)`. Mutators refuse a series id unless
+  `series=True`, so one occurrence is the easy target and the whole series is the deliberate
+  one. Moving an occurrence changes its id.
+- **Times are local wall clock, in whenever.** Outlook reads and returns appointment times
+  and due dates as local wall-clock time, so mailtool holds them as whenever `PlainDateTime`
+  and `Date` (stdlib `datetime` appears only at the COM boundary). Every value crosses that
+  boundary through `to_outlook` and `from_outlook`. pywin32 shifts a naive datetime from
+  local time to UTC on the way in, so `to_outlook` hands it the wall-clock time labelled UTC,
+  which passes through unchanged; a naive datetime written straight to COM lands off by the
+  UTC offset.
 - **Filters.** `Items.Restrict` speaks Jet, which has no LIKE. Filters containing LIKE are
   translated to DASL (`@SQL=`) through a verified field map in `bridge.py`.
-- **Free/busy** takes an email address directly and defaults to the current user.
+- **Free/busy** takes an email address directly and defaults to the current user's SMTP address
+  (`current_user_smtp_address`; `CurrentUser.Address` is an Exchange DN). It returns
+  busy blocks (free time is the gaps) from `start_date` through `end_date` inclusive, in
+  `interval_minutes` slots. Outlook's `FreeBusy` always answers for a fixed span from
+  midnight of the start date (29 days on Exchange) and ignores the time of day, so the end
+  is applied by trimming its answer; a range past the span raises.
 - **Inbox rules** are written through COM, not Exchange PowerShell. Object-valued rule
   properties (`MoveToFolder.Folder`) must be set with `set_com_ref`: pywin32's plain
   property put is silently dropped by Outlook, and `Rules.Save()` then rejects the whole

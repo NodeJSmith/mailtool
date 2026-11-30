@@ -13,7 +13,11 @@ import sys
 import traceback
 from typing import NoReturn
 
-from mailtool.bridge import MailtoolError, OutlookBridge
+from mailtool.bridge import (
+    DEFAULT_FREE_BUSY_INTERVAL_MINUTES,
+    MailtoolError,
+    OutlookBridge,
+)
 
 
 def _check_platform() -> None:
@@ -126,7 +130,9 @@ def main() -> None:
     cal_parser = subparsers.add_parser("calendar", help="List calendar events")
     cal_parser.add_argument("--days", type=int, default=7, help="Days ahead to look")
     cal_parser.add_argument(
-        "--all", action="store_true", help="Show all events without date filtering"
+        "--all",
+        action="store_true",
+        help="Show the next 365 days (the longest window allowed)",
     )
 
     # Get email command
@@ -229,17 +235,33 @@ def main() -> None:
     get_appt_parser = subparsers.add_parser(
         "appointment", help="Get appointment details"
     )
-    get_appt_parser.add_argument("--id", required=True, help="Appointment entry ID")
+    get_appt_parser.add_argument(
+        "--id", required=True, help="Appointment or occurrence entry ID"
+    )
 
     # Delete appointment command
     del_appt_parser = subparsers.add_parser("delete-appt", help="Delete an appointment")
-    del_appt_parser.add_argument("--id", required=True, help="Appointment entry ID")
+    del_appt_parser.add_argument(
+        "--id", required=True, help="Appointment or occurrence entry ID"
+    )
+    del_appt_parser.add_argument(
+        "--series",
+        action="store_true",
+        help="Act on the whole recurring series, not one occurrence",
+    )
 
     # Respond to meeting command
     respond_parser = subparsers.add_parser(
         "respond", help="Respond to meeting invitation"
     )
-    respond_parser.add_argument("--id", required=True, help="Appointment entry ID")
+    respond_parser.add_argument(
+        "--id", required=True, help="Appointment or occurrence entry ID"
+    )
+    respond_parser.add_argument(
+        "--series",
+        action="store_true",
+        help="Act on the whole recurring series, not one occurrence",
+    )
     respond_parser.add_argument(
         "--response",
         required=True,
@@ -248,7 +270,9 @@ def main() -> None:
     )
 
     # Free/busy command
-    freebusy_parser = subparsers.add_parser("freebusy", help="Get free/busy status")
+    freebusy_parser = subparsers.add_parser(
+        "freebusy", help="List busy blocks for a person over a date range"
+    )
     freebusy_parser.add_argument(
         "--email", help="Email address to check (defaults to current user)"
     )
@@ -256,7 +280,16 @@ def main() -> None:
         "--start", help="Start date (YYYY-MM-DD, defaults to today)"
     )
     freebusy_parser.add_argument(
-        "--end", help="End date (YYYY-MM-DD, defaults to tomorrow)"
+        "--end",
+        help="Last day to check, inclusive (YYYY-MM-DD, defaults to --start). "
+        "Outlook only covers a fixed span from --start (29 days on Exchange)",
+    )
+    freebusy_parser.add_argument(
+        "--interval",
+        type=int,
+        default=DEFAULT_FREE_BUSY_INTERVAL_MINUTES,
+        help="Slot size in minutes; must divide a day evenly, e.g. 15, 30, 60 "
+        "(default: %(default)s)",
     )
     freebusy_parser.add_argument(
         "--id", help="DEPRECATED: Appointment entry ID (use --email instead)"
@@ -264,7 +297,14 @@ def main() -> None:
 
     # Edit appointment command
     edit_appt_parser = subparsers.add_parser("edit-appt", help="Edit an appointment")
-    edit_appt_parser.add_argument("--id", required=True, help="Appointment entry ID")
+    edit_appt_parser.add_argument(
+        "--id", required=True, help="Appointment or occurrence entry ID"
+    )
+    edit_appt_parser.add_argument(
+        "--series",
+        action="store_true",
+        help="Act on the whole recurring series, not one occurrence",
+    )
     edit_appt_parser.add_argument(
         "--required", help="Required attendees (comma-separated)"
     )
@@ -519,7 +559,7 @@ def run_command(bridge: OutlookBridge, args: argparse.Namespace) -> None:
         print(json.dumps(appointment, indent=2))
 
     elif args.command == "delete-appt":
-        bridge.delete_appointment(args.id)
+        bridge.delete_appointment(args.id, series=args.series)
         print(json.dumps({"status": "success", "message": "Appointment deleted"}))
 
     elif args.command == "edit-appt":
@@ -532,11 +572,12 @@ def run_command(bridge: OutlookBridge, args: argparse.Namespace) -> None:
             end=args.end,
             location=args.location,
             body=args.body,
+            series=args.series,
         )
         print(json.dumps({"status": "success", "message": "Appointment updated"}))
 
     elif args.command == "respond":
-        bridge.respond_to_meeting(args.id, args.response)
+        bridge.respond_to_meeting(args.id, args.response, series=args.series)
         outcome = {
             "accept": "accepted",
             "decline": "declined",
@@ -550,6 +591,9 @@ def run_command(bridge: OutlookBridge, args: argparse.Namespace) -> None:
             start_date=getattr(args, "start", None),
             end_date=getattr(args, "end", None),
             entry_id=getattr(args, "id", None),
+            interval_minutes=getattr(
+                args, "interval", DEFAULT_FREE_BUSY_INTERVAL_MINUTES
+            ),
         )
         if not freebusy.get("resolved"):
             fail(f"Could not resolve email address: {freebusy.get('email')}")
