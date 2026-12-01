@@ -19,6 +19,8 @@ from mailtool.bridge import (
 
 from .conftest import TEST_PREFIX
 
+DELETED_ITEMS_ID = "deleted-items-id"
+
 
 class FakeOleObj:
     """Records IDispatch::Invoke calls; a by-reference put of Folder sets it.
@@ -40,9 +42,16 @@ class FakeOleObj:
 
 
 class FakeFolder:
-    def __init__(self, path):
+    """A mail folder in a store whose Deleted Items folder has DELETED_ITEMS_ID."""
+
+    def __init__(self, path, entry_id="folder-id"):
         self.FolderPath = path
+        self.EntryID = entry_id
         self._oleobj_ = SimpleNamespace(owner=self)
+        self.Store = SimpleNamespace(
+            GetDefaultFolder=lambda kind: SimpleNamespace(EntryID=DELETED_ITEMS_ID)
+        )
+        self.Session = SimpleNamespace(CompareEntryIDs=lambda a, b: a == b)
 
 
 class FakeMoveAction:
@@ -255,6 +264,20 @@ def test_delete_and_run_require_an_existing_rule():
 
 
 @pytest.mark.unit
+def test_rule_to_dict_reports_a_move_to_deleted_items_as_delete():
+    """Exchange saves a delete action as a move to Deleted Items."""
+    rule = FakeRule("noise")
+    move = rule.Actions.MoveToFolder
+    move.Enabled = True
+    move.Folder = FakeFolder("\\\\me\\Deleted Items", entry_id=DELETED_ITEMS_ID)
+
+    described = rule_to_dict(rule)
+
+    assert described["delete"] is True
+    assert described["move_to"] is None
+
+
+@pytest.mark.unit
 def test_rule_to_dict_reports_disabled_conditions_as_empty():
     rule = FakeRule("plain")
     rule.Conditions.Subject.Text = ("ignored",)
@@ -312,6 +335,20 @@ def test_cli_rules_create_needs_an_action(monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert exc.value.code == 2
+
+
+def test_live_delete_rule_reads_back_as_delete(bridge):
+    """Outlook keeps a delete action as a move to Deleted Items; list_rules hides that."""
+    name = f"{TEST_PREFIX}delete rule"
+    try:
+        rule = bridge.create_rule(
+            name, ["nobody@example.invalid"], subject=["mailtool live"], delete=True
+        )
+        assert rule["delete"] is True
+        assert rule["move_to"] is None
+    finally:
+        with contextlib.suppress(MailtoolError):
+            bridge.delete_rule(name)
 
 
 def test_live_rule_round_trip(bridge):

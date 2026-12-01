@@ -57,6 +57,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- **`rules list` reports delete rules as deletes.** Exchange saves a rule's delete action as
+  a move to Deleted Items, so `list` (and `create --delete`'s read-back) showed `delete: false`
+  with `move_to` set to Deleted Items. A move there is now reported as `delete: true`.
 - **`freebusy` with no `--email` reports your SMTP address.** It used to report
   `CurrentUser.Address`, which on Exchange is an internal `/o=ExchangeLabs/...` DN.
 - **Appointment times are saved as given.** `create-appt` and `edit-appt` saved times off by
