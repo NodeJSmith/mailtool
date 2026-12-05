@@ -2015,8 +2015,10 @@ class OutlookBridge:
             )
         item = self.require_appointment(entry_id, "Meeting", series)
         with _com_operation("respond to meeting"):
-            item.Response(response_map[response.lower()])
-            item.Send()
+            # Respond returns the response as a MeetingItem; sending that, not the
+            # appointment, is what tells the organizer. True suppresses Outlook's dialog.
+            reply = item.Respond(response_map[response.lower()], True)
+            reply.Send()
             return True
 
     def delete_appointment(self, entry_id, series=False):

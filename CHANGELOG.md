@@ -57,6 +57,9 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- **`respond` works.** `respond_to_meeting` called `AppointmentItem.Response`, which Outlook
+  doesn't have, so every accept, decline, or tentative failed. It now calls `Respond` and sends
+  the returned meeting response without showing a dialog.
 - **`rules list` reports delete rules as deletes.** Exchange saves a rule's delete action as
   a move to Deleted Items, so `list` (and `create --delete`'s read-back) showed `delete: false`
   with `move_to` set to Deleted Items. A move there is now reported as `delete: true`.

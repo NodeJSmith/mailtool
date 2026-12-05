@@ -71,11 +71,22 @@ class FakeAppointment:
     def Delete(self):  # noqa: N802 - mirrors Outlook COM API
         self.calls.append("Delete")
 
-    def Response(self, code):  # noqa: N802 - mirrors Outlook COM API
-        self.calls.append(("Response", code))
+    def Respond(self, code, no_ui=False):  # noqa: N802 - mirrors Outlook COM API
+        self.calls.append(("Respond", code, no_ui))
+        return FakeMeetingReply(self.calls)
 
     def Send(self):  # noqa: N802 - mirrors Outlook COM API
         self.calls.append("Send")
+
+
+class FakeMeetingReply:
+    """The MeetingItem that AppointmentItem.Respond returns; sending it sends the response."""
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def Send(self):  # noqa: N802 - mirrors Outlook COM API
+        self.calls.append("SendReply")
 
 
 class FakePattern:
@@ -198,7 +209,7 @@ class TestMutatorsTargetOneOccurrence:
         [
             ("delete_appointment", (), "Delete"),
             ("edit_appointment", (), "Save"),
-            ("respond_to_meeting", ("accept",), "Send"),
+            ("respond_to_meeting", ("accept",), "SendReply"),
         ],
     )
     def test_occurrence_id_changes_only_that_occurrence(self, method, extra, expected):
@@ -209,6 +220,13 @@ class TestMutatorsTargetOneOccurrence:
         assert expected in series.tue.calls
         assert series.calls == []
         assert series.mon.calls == []
+
+    def test_decline_responds_and_sends_the_reply(self):
+        bridge, series = series_bridge()
+
+        bridge.respond_to_meeting(occurrence_id(SERIES_ID, TUE), "decline")
+
+        assert series.tue.calls == [("Respond", 4, True), "SendReply"]
 
     @pytest.mark.parametrize(
         ("method", "extra"),
