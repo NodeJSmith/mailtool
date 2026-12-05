@@ -183,6 +183,9 @@ class TestMailItemToDict:
         assert d["has_attachments"] is True
         assert d["conversation_id"] == "conv-1"
         assert d["conversation_topic"] == "Hello"
+        assert "body_top" in d
+        assert "body" in d
+        assert "attachments" in d
         # body_top should be the cleaned new message only.
         assert d["body_top"] == "Body text"
         assert d["body"] == _FakeMailItem.Body

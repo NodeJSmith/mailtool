@@ -21,6 +21,11 @@ upstream, so nothing here publishes.
 
 - `src/mailtool/bridge.py`: `OutlookBridge`, all COM access. Imports pywin32 defensively so
   its static helpers and constants can be tested on any platform.
+- `src/mailtool/records.py`: TypedDicts for every dict `OutlookBridge` returns, which the CLI
+  prints as JSON. They're the output contract; pyright checks the bridge builds them right.
+  COM objects are typed `ComObject` (`Any`), since pywin32 gives them no static type;
+  `tests/test_com_member_names.py` checks the member names against Outlook's type library
+  instead. Ruff's `ANN` rules require full annotations in `src/`.
 - `src/mailtool/cli.py`: argparse CLI. Checks for Windows and pywin32 first so a bad
   environment gets a readable error (help text on stderr, error JSON on stdout, exit 1).
   stdout carries only JSON: every command prints its result or `{"status": "error", ...}`
