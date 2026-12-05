@@ -9,6 +9,10 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- **Typed bridge.** Every function in `src/` is annotated, and the dicts `OutlookBridge`
+  returns are TypedDicts in `mailtool.records` (`Email`, `CalendarEvent`, `Task`, `Rule`,
+  ...), so pyright checks the JSON output contract. Ruff's `ANN` rules keep `src/` fully
+  annotated.
 - **COM member-name check.** A unit test fails when `bridge.py` names a COM member that
   isn't in Outlook's type library, checked against a committed snapshot
   (`tests/data/outlook_members.json`, regenerated on Windows by

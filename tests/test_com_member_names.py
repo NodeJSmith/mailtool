@@ -42,10 +42,26 @@ NAME_ARG_CALLS = {
 }
 
 
+def annotation_nodes(tree):
+    """Every node inside a type annotation; annotations never reach COM."""
+    annotations = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg | ast.AnnAssign) and node.annotation is not None:
+            annotations.append(node.annotation)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.returns:
+            annotations.append(node.returns)
+    return {id(n) for a in annotations for n in ast.walk(a)}
+
+
 def com_member_names(source):
-    """Capitalized attribute names, plus member names passed as strings to getattr-style calls."""
+    """Capitalized attribute names outside annotations, plus member names passed as
+    strings to getattr-style calls."""
+    tree = ast.parse(source)
+    skip = annotation_nodes(tree)
     names = set()
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(tree):
+        if id(node) in skip:
+            continue
         if isinstance(node, ast.Attribute) and node.attr[:1].isupper():
             names.add(node.attr)
         elif isinstance(node, ast.Call):
@@ -81,7 +97,10 @@ def test_bridge_uses_only_outlook_members():
 
 @pytest.mark.unit
 def test_finds_attribute_and_string_member_names():
-    source = 'item.Respond(4, True)\nself._safe_get_attr(a, "ContentType", None)\nre.compile("x")'
+    source = (
+        'item.Respond(4, True)\nself._safe_get_attr(a, "ContentType", None)\nre.compile("x")\n'
+        "def f(m: re.Match[str]) -> re.Pattern[str]: x: re.Match = m"
+    )
 
     assert com_member_names(source) == {"Respond", "ContentType"}
 

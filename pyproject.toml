@@ -91,6 +91,7 @@ select = [
     "ARG",   # flake8-unused-arguments
     "PERF",  # Perflint
     "RUF",   # Ruff-specific rules
+    "ANN",   # flake8-annotations: every function in src/ is fully annotated
 ]
 
 ignore = [
@@ -98,6 +99,7 @@ ignore = [
     "PT011", # pytest.raises() too strict for our test patterns
     "ARG001", # Unused function argument common in callbacks
     "SIM108", # Ternary operator can reduce readability
+    "ANN401", # COM objects are Any (ComObject in bridge.py); pywin32 gives them no type
 ]
 
 fixable = ["ALL"]
@@ -112,6 +114,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
     "S101",   # Allow assert in tests
     "ARG",    # Allow unused arguments in test fixtures
     "PLR2004",  # Allow magic values in tests
+    "ANN",    # Test functions and COM fakes stay unannotated
 ]
 
 # Allow specific rules in __init__.py files

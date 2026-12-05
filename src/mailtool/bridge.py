@@ -22,10 +22,26 @@ import os
 import re
 import sys
 from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from whenever import SYSTEM_TZ, Date, PlainDateTime, Time, ZonedDateTime
+
+from mailtool.records import (
+    Appointment,
+    Attachment,
+    CalendarEvent,
+    Email,
+    Folder,
+    FreeBusy,
+    FreeBusyBlock,
+    FreeBusyUnresolved,
+    InboxStats,
+    Rule,
+    RuleRun,
+    Task,
+)
 
 try:
     import win32com.client
@@ -40,6 +56,10 @@ try:
     import pywintypes
 except ImportError:
     pywintypes = None
+
+# An Outlook COM object. pywin32's late binding gives these no static type, so this is
+# Any; tests/test_com_member_names.py checks the member names bridge.py uses instead.
+ComObject = Any
 
 # Exception types a COM attribute read can legitimately raise: a COM failure
 # (pywintypes.com_error, when pywin32 is present) or a missing attribute.
@@ -243,10 +263,10 @@ _STRING_LITERAL_RE = re.compile(r"'[^']*'")
 _LITERAL_PLACEHOLDER = "\x00LITERAL{}\x00"
 
 
-def _jet_to_dasl(filter_query):
+def _jet_to_dasl(filter_query: str) -> str:
     """Translate a Jet-style filter string to DASL ("@SQL=" prefixed)."""
 
-    def _field(match):
+    def _field(match: re.Match[str]) -> str:
         name = re.sub(r"\s+", "", match.group(1)).lower()
         try:
             return DASL_FIELD_MAP[name]
@@ -262,7 +282,7 @@ def _jet_to_dasl(filter_query):
     # '%[External]%', '%TRUE%') are never mistaken for filter syntax.
     literals = []
 
-    def _mask(match):
+    def _mask(match: re.Match[str]) -> str:
         literals.append(match.group(0))
         return _LITERAL_PLACEHOLDER.format(len(literals) - 1)
 
@@ -289,7 +309,7 @@ def _jet_to_dasl(filter_query):
     return f"@SQL={dasl}"
 
 
-def translate_filter(filter_query):
+def translate_filter(filter_query: str) -> str:
     """
     Prepare a user filter for Items.Restrict.
 
@@ -319,7 +339,7 @@ def translate_filter(filter_query):
     return filter_query
 
 
-def _child_folder_by_name(parent, name):
+def _child_folder_by_name(parent: ComObject, name: str) -> ComObject | None:
     """Return the direct child of `parent` named `name` (case-insensitive), or
     None if there isn't one.
 
@@ -343,7 +363,7 @@ def _child_folder_by_name(parent, name):
     return None
 
 
-def _folder_by_path(root, path_parts):
+def _folder_by_path(root: ComObject, path_parts: Sequence[str]) -> ComObject | None:
     """Walk a list of folder-name segments from `root` (e.g. ["Inbox",
     "Databricks Alerts"]). Each segment is matched case-insensitively.
     Returns the resolved folder, or None if any segment doesn't exist.
@@ -357,8 +377,11 @@ def _folder_by_path(root, path_parts):
 
 
 def _find_folder_by_name(
-    folder, target_name, max_depth, max_visited=FOLDER_SEARCH_MAX_VISITED
-):
+    folder: ComObject,
+    target_name: str,
+    max_depth: int,
+    max_visited: int = FOLDER_SEARCH_MAX_VISITED,
+) -> ComObject | None:
     """Breadth-first, case-insensitive search for `target_name` among the
     descendants of `folder`, bounded to `max_depth` levels below it and
     `max_visited` folders visited in total.
@@ -416,7 +439,7 @@ def _find_folder_by_name(
     return None
 
 
-def _com_error_codes(error):
+def _com_error_codes(error: BaseException) -> set[int | None]:
     """The error's own hresult plus the real Outlook code, when there is one.
 
     pywin32 reports Outlook's errors as DISP_E_EXCEPTION (-2147352567) with the
@@ -429,7 +452,7 @@ def _com_error_codes(error):
     return codes
 
 
-def _is_not_found_error(error):
+def _is_not_found_error(error: BaseException) -> bool:
     """True if a COM error says no item has the requested EntryID."""
     return bool(_com_error_codes(error) & NOT_FOUND_HRESULTS)
 
@@ -461,7 +484,7 @@ def date_to_outlook(day: Date) -> datetime:
     return to_outlook(day.at(Time(0, 0)))
 
 
-def from_outlook(value) -> PlainDateTime | None:
+def from_outlook(value: Any) -> PlainDateTime | None:
     """Read an Outlook COM time as local wall clock, or None if unreadable.
 
     Outlook returns local wall-clock time, which pywin32 labels with a UTC
@@ -479,24 +502,24 @@ def from_outlook(value) -> PlainDateTime | None:
         return None
 
 
-def format_outlook_time(value):
+def format_outlook_time(value: Any) -> str | None:
     """Output string for an Outlook COM time: "YYYY-MM-DD HH:MM:SS", or None."""
     wall = from_outlook(value)
     return wall.format(WALL_CLOCK_PATTERN) if wall else None
 
 
-def format_outlook_date(value):
+def format_outlook_date(value: Any) -> str | None:
     """Output string for the date of an Outlook COM time: "YYYY-MM-DD", or None."""
     wall = from_outlook(value)
     return wall.date().format(DATE_PATTERN) if wall else None
 
 
-def parse_wall_clock(text) -> PlainDateTime:
+def parse_wall_clock(text: str) -> PlainDateTime:
     """Parse a "YYYY-MM-DD HH:MM:SS" local wall-clock time (raises ValueError)."""
     return PlainDateTime.parse(text, pattern=WALL_CLOCK_PATTERN)
 
 
-def parse_date(value) -> Date:
+def parse_date(value: str | Date) -> Date:
     """A "YYYY-MM-DD" string parsed into a Date (raises ValueError).
 
     A Date passes through, for library callers of get_free_busy.
@@ -513,14 +536,14 @@ def now_wall_clock() -> PlainDateTime:
 
 def free_busy_blocks(
     slots: str, start: PlainDateTime, interval_minutes: int
-) -> list[dict]:
+) -> list[FreeBusyBlock]:
     """Merge Outlook's free/busy digits into {start, end, status} blocks.
 
     `slots` has one digit per `interval_minutes` from `start`; free slots are
     left out, so free time is the gaps between blocks.
     """
 
-    def slot_time(index):
+    def slot_time(index: int) -> str:
         # Slot N is N intervals of wall-clock time after start: Outlook gives
         # every day the same number of slots, DST days included, so a slot's
         # time is plain wall-clock arithmetic rather than elapsed time.
@@ -528,7 +551,7 @@ def free_busy_blocks(
             minutes=index * interval_minutes, naive_arithmetic_ok=True
         ).format(WALL_CLOCK_PATTERN)
 
-    blocks = []
+    blocks: list[FreeBusyBlock] = []
     # Slots run_start..index-1 all have run_status; a run ends when the digit
     # changes. The appended free slot ends a run that reaches the window's end.
     run_start, run_status = 0, FREE_SLOT
@@ -549,7 +572,7 @@ def free_busy_blocks(
     return blocks
 
 
-def split_appointment_id(entry_id):
+def split_appointment_id(entry_id: str) -> tuple[str, PlainDateTime | None]:
     """Split an appointment id into (EntryID, occurrence start or None).
 
     A plain EntryID has no start. A suffix that doesn't parse as a start leaves
@@ -574,7 +597,7 @@ class MailtoolError(RuntimeError):
 
 
 @contextlib.contextmanager
-def _com_operation(action):
+def _com_operation(action: str) -> Iterator[None]:
     """Re-raise any failure inside the block as MailtoolError("<action> failed: ...").
 
     MailtoolError raised inside the block passes through unchanged so its
@@ -588,7 +611,7 @@ def _com_operation(action):
         raise MailtoolError(f"{action} failed: {e}") from e
 
 
-def get_mapi_property(item, tag, default=None):
+def get_mapi_property(item: ComObject, tag: str, default: Any = None) -> Any:
     """Read a MAPI property through PropertyAccessor; `default` when the read fails.
 
     GetProperty raises a COM error for a property the item doesn't carry, which is normal
@@ -601,12 +624,12 @@ def get_mapi_property(item, tag, default=None):
         return default
 
 
-def _warn_skipped(what, error):
+def _warn_skipped(what: str, error: object) -> None:
     """Report one item skipped inside a list loop; the call as a whole goes on."""
     print(f"Warning: skipped {what}: {error}", file=sys.stderr)
 
 
-def set_com_ref(obj, prop, value):
+def set_com_ref(obj: ComObject, prop: str, value: ComObject) -> None:
     """Assign an object-valued COM property by reference (DISPATCH_PROPERTYPUTREF).
 
     A plain `obj.prop = value` is a by-value put under pywin32's late binding,
@@ -617,13 +640,13 @@ def set_com_ref(obj, prop, value):
     obj._oleobj_.Invoke(dispid, 0, DISPATCH_PROPERTYPUTREF, False, value._oleobj_)
 
 
-def is_deleted_items(folder):
+def is_deleted_items(folder: ComObject) -> bool:
     """True if `folder` is its store's Deleted Items folder."""
     deleted = folder.Store.GetDefaultFolder(OL_FOLDER_DELETED_ITEMS)
     return bool(folder.Session.CompareEntryIDs(folder.EntryID, deleted.EntryID))
 
 
-def rule_to_dict(rule):
+def rule_to_dict(rule: ComObject) -> Rule:
     """Describe a rule's sender, subject, and exception conditions and its
     move/delete action. Other condition and action kinds aren't reported.
 
@@ -632,7 +655,7 @@ def rule_to_dict(rule):
     """
     conditions, actions = rule.Conditions, rule.Actions
 
-    def texts(condition, attr):
+    def texts(condition: ComObject, attr: str) -> list[str]:
         return list(getattr(condition, attr) or ()) if condition.Enabled else []
 
     move_to = None
@@ -655,7 +678,7 @@ def rule_to_dict(rule):
     }
 
 
-def find_rule(rules, name):
+def find_rule(rules: ComObject, name: str) -> ComObject | None:
     """Return the rule in `rules` named exactly `name`, or None."""
     with _com_operation("look up inbox rules"):
         for rule in rules:
@@ -664,7 +687,7 @@ def find_rule(rules, name):
     return None
 
 
-def require_rule(rules, name):
+def require_rule(rules: ComObject, name: str) -> ComObject:
     """Like find_rule, but a missing rule raises MailtoolError."""
     rule = find_rule(rules, name)
     if rule is None:
@@ -676,7 +699,7 @@ class OutlookBridge:
     """Bridge to Outlook application via COM"""
 
     @staticmethod
-    def _safe_get_attr(obj, attr, default=None) -> Any:
+    def _safe_get_attr(obj: ComObject, attr: str, default: Any = None) -> Any:
         """
         Safely get an attribute from a COM object, handling COM errors gracefully
 
@@ -693,7 +716,7 @@ class OutlookBridge:
         except COM_ATTR_ERRORS:
             return default
 
-    def __init__(self, default_account: str | None = None):
+    def __init__(self, default_account: str | None = None) -> None:
         """
         Connect to running Outlook instance or start it
 
@@ -726,7 +749,7 @@ class OutlookBridge:
             self.set_default_account(default_account)
 
     # -- Helper methods for account/folder resolution -----------------
-    def _find_root_by_name(self, acc_name: str):
+    def _find_root_by_name(self, acc_name: str) -> ComObject | None:
         """Find and return the root folder object for an account by name (case-insensitive).
 
         Returns None if not found.
@@ -758,7 +781,7 @@ class OutlookBridge:
 
         return None
 
-    def _get_root(self):
+    def _get_root(self) -> ComObject | None:
         """Return the active root folder to use (default account root if set, else the first mailbox/root)."""
         if self.default_root_folder:
             return self.default_root_folder
@@ -786,7 +809,7 @@ class OutlookBridge:
                     continue
         return None
 
-    def _find_account_by_name(self, name: str):
+    def _find_account_by_name(self, name: str) -> ComObject | None:
         """Find an Outlook Account object by SMTP address or display name (case-insensitive)."""
         if not name:
             return None
@@ -812,7 +835,7 @@ class OutlookBridge:
             pass
         return None
 
-    def set_default_account(self, acc_name: str):
+    def set_default_account(self, acc_name: str) -> Literal[True]:
         """
         Set the default account by name
 
@@ -837,7 +860,7 @@ class OutlookBridge:
             self.namespace.DefaultStore = root.Store
         return True
 
-    def get_item_of_class(self, entry_id, olclass):
+    def get_item_of_class(self, entry_id: str, olclass: int) -> ComObject | None:
         """Like get_item_by_id, but None also when the item is another type.
 
         An EntryID for an email must not be read or edited as an appointment.
@@ -850,7 +873,9 @@ class OutlookBridge:
             item_class = item.Class
         return item if item_class == olclass else None
 
-    def _require_item(self, entry_id, kind, olclass=None):
+    def _require_item(
+        self, entry_id: str, kind: str, olclass: int | None = None
+    ) -> ComObject:
         """Return the item for entry_id, raising MailtoolError if it doesn't exist
         (or isn't of Outlook class `olclass`, when given).
 
@@ -865,7 +890,7 @@ class OutlookBridge:
             raise MailtoolError(f"{kind} not found: {entry_id}")
         return item
 
-    def get_appointment_item(self, entry_id):
+    def get_appointment_item(self, entry_id: str) -> ComObject | None:
         """Resolve an appointment id to its AppointmentItem, or None if missing.
 
         `entry_id` is a plain EntryID (a single appointment, or a whole
@@ -889,7 +914,7 @@ class OutlookBridge:
                     return None
                 raise
 
-    def require_appointment(self, entry_id, kind, series):
+    def require_appointment(self, entry_id: str, kind: str, series: bool) -> ComObject:
         """Resolve `entry_id` for a mutator: the item to change, or raise.
 
         A recurring series is changed only when `series` is True, so a series
@@ -913,7 +938,7 @@ class OutlookBridge:
             return self._require_item(series_id, kind, OL_APPOINTMENT)
         return item
 
-    def appointment_ids(self, item):
+    def appointment_ids(self, item: ComObject) -> tuple[str, str | None]:
         """(entry_id, series_id) for an appointment.
 
         entry_id addresses exactly this item: an occurrence id for one
@@ -933,7 +958,7 @@ class OutlookBridge:
             return entry_id, entry_id
         return entry_id, None
 
-    def get_inbox(self):
+    def get_inbox(self) -> ComObject:
         """Get the inbox folder.
 
         Raises:
@@ -950,7 +975,7 @@ class OutlookBridge:
         with _com_operation("get the Inbox folder"):
             return self.namespace.GetDefaultFolder(6)  # 6 = olFolderInbox
 
-    def list_folders(self, acc_name: str | None = None) -> dict[str, list[dict]]:
+    def list_folders(self, acc_name: str | None = None) -> dict[str, list[Folder]]:
         """
         Recursively list all folders for all accounts.
         Args:
@@ -963,8 +988,10 @@ class OutlookBridge:
                 details fails.
         """
 
-        def retrieve_folder_details(folder, parent_folder, depth):
-            all_items = [
+        def retrieve_folder_details(
+            folder: ComObject, parent_folder: ComObject | None, depth: int
+        ) -> list[Folder]:
+            all_items: list[Folder] = [
                 {
                     "name": folder.Name,
                     "id": folder.EntryID,
@@ -980,7 +1007,7 @@ class OutlookBridge:
                 all_items.extend(retrieve_folder_details(subfolder, folder, depth + 1))
             return all_items
 
-        final = {}
+        final: dict[str, list[Folder]] = {}
         with _com_operation("list folders"):
             accounts = self.namespace.Folders
             for i in range(1, accounts.Count + 1):
@@ -995,7 +1022,9 @@ class OutlookBridge:
             raise MailtoolError(f"Account not found: {acc_name}")
         return final
 
-    def search_account_roots(self, search):
+    def search_account_roots(
+        self, search: Callable[[ComObject], ComObject | None]
+    ) -> ComObject | None:
         """Call `search(root)` on each account root until it returns a folder.
 
         Returns None if no root has it. A root that fails is warned about; if
@@ -1020,7 +1049,7 @@ class OutlookBridge:
             ) from first_failure
         return None
 
-    def get_calendar(self):
+    def get_calendar(self) -> ComObject | None:
         """Get the calendar folder.
 
         Returns:
@@ -1042,7 +1071,7 @@ class OutlookBridge:
             lambda account_root: _child_folder_by_name(account_root, "Calendar")
         )
 
-    def get_tasks(self):
+    def get_tasks(self) -> ComObject:
         """Get the tasks folder.
 
         Raises:
@@ -1057,7 +1086,7 @@ class OutlookBridge:
         with _com_operation("get the Tasks folder"):
             return self.namespace.GetDefaultFolder(13)  # 13 = olFolderTasks
 
-    def get_folder_by_name(self, folder_name):
+    def get_folder_by_name(self, folder_name: str | None) -> ComObject | None:
         """
         Get a folder by name or by a "\\"-separated path from an account
         root (e.g. "Sent Items", "Archive", or "Inbox\\Databricks Alerts"
@@ -1129,7 +1158,7 @@ class OutlookBridge:
             raise root_error
         return found
 
-    def _resolve_folder(self, folder):
+    def _resolve_folder(self, folder: str) -> tuple[ComObject, str]:
         """
         Resolve `folder` to a mail folder.
 
@@ -1159,7 +1188,7 @@ class OutlookBridge:
             raise MailtoolError(f"Folder not found: {folder}")
         return mail_folder, folder
 
-    def get_item_by_id(self, entry_id):
+    def get_item_by_id(self, entry_id: str) -> ComObject | None:
         """
         Get any Outlook item by EntryID (O(1) direct access)
 
@@ -1181,7 +1210,7 @@ class OutlookBridge:
                 return None
             raise MailtoolError(f"Could not look up item {entry_id}: {e}") from e
 
-    def resolve_smtp_address(self, mail_item):
+    def resolve_smtp_address(self, mail_item: ComObject) -> str:
         """
         Get the SMTP address of a mail item's sender.
 
@@ -1238,7 +1267,7 @@ class OutlookBridge:
             return self._safe_get_attr(mail_item, "SenderEmailAddress", "") or ""
 
     @staticmethod
-    def _attachment_count(item):
+    def _attachment_count(item: ComObject) -> int:
         """Return the number of attachments on a COM item.
 
         A failed read raises rather than reporting 0, so it can't pass for "no
@@ -1247,9 +1276,9 @@ class OutlookBridge:
         with _com_operation("count attachments"):
             return item.Attachments.Count
 
-    def _extract_attachments(self, item):
+    def _extract_attachments(self, item: ComObject) -> list[Attachment]:
         """Build a list of attachment-metadata dicts from a COM item."""
-        out = []
+        out: list[Attachment] = []
         with _com_operation("read attachments"):
             attachments = item.Attachments
             count = attachments.Count
@@ -1270,7 +1299,7 @@ class OutlookBridge:
         return out
 
     @staticmethod
-    def _clean_body_top(body, max_chars=1000):
+    def _clean_body_top(body: str | None, max_chars: int = 1000) -> str:
         """Return the 'new' portion of an email body: text before quoted reply
         chains, forwarded headers, and signature blocks.
 
@@ -1316,7 +1345,9 @@ class OutlookBridge:
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
         return cleaned[:max_chars]
 
-    def _mail_item_to_dict(self, item, *, include_body=False):
+    def _mail_item_to_dict(
+        self, item: ComObject, *, include_body: bool = False
+    ) -> Email:
         """Build an email dict from a COM item using safe accessors throughout.
 
         Works for MailItem as well as non-mail items (meeting notifications, etc.):
@@ -1326,7 +1357,7 @@ class OutlookBridge:
         message_class = (
             self._safe_get_attr(item, "MessageClass", "IPM.Note") or "IPM.Note"
         )
-        d = {
+        d: Email = {
             "entry_id": self._safe_get_attr(item, "EntryID", "") or "",
             "subject": self._safe_get_attr(item, "Subject", "") or "",
             "sender": self.resolve_smtp_address(item),
@@ -1354,7 +1385,7 @@ class OutlookBridge:
         return d
 
     @staticmethod
-    def restrict_to_mail(items, include_non_mail):
+    def restrict_to_mail(items: ComObject, include_non_mail: bool) -> ComObject:
         """Filter `items` to real emails (IPM.Note*) unless the caller opts out.
 
         Restrict can fail on unusual folders; the unfiltered collection is
@@ -1372,7 +1403,9 @@ class OutlookBridge:
             )
             return items
 
-    def list_emails(self, limit=10, folder="Inbox", include_non_mail=False):
+    def list_emails(
+        self, limit: int = 10, folder: str = "Inbox", include_non_mail: bool = False
+    ) -> list[Email]:
         """
         List emails from the specified folder.
 
@@ -1417,7 +1450,7 @@ class OutlookBridge:
 
             return emails
 
-    def get_email_body(self, entry_id):
+    def get_email_body(self, entry_id: str) -> Email | None:
         """
         Get the full body and metadata of an item by entry ID (O(1) direct access).
 
@@ -1441,7 +1474,9 @@ class OutlookBridge:
         with _com_operation(f"read email {entry_id}"):
             return self._mail_item_to_dict(item, include_body=True)
 
-    def get_email_bodies(self, entry_ids, include_body=True):
+    def get_email_bodies(
+        self, entry_ids: Iterable[str] | None, include_body: bool = True
+    ) -> list[Email]:
         """
         Bulk-fetch full details for many EntryIDs in a single call (O(1) each).
 
@@ -1473,7 +1508,7 @@ class OutlookBridge:
         return results
 
     @staticmethod
-    def _calendar_range_filter(start_dt, end_dt):
+    def _calendar_range_filter(start_dt: PlainDateTime, end_dt: PlainDateTime) -> str:
         """
         Build the combined DASL filter for appointments overlapping
         [start_dt, end_dt]: the MessageClass range (appointments only, so
@@ -1497,7 +1532,9 @@ class OutlookBridge:
             f"'{start_dt.format(DASL_DATETIME_PATTERN)}')"
         )
 
-    def list_calendar_events(self, days=7, all_events=False):
+    def list_calendar_events(
+        self, days: int = 7, all_events: bool = False
+    ) -> list[CalendarEvent]:
         """
         List calendar events for the next N days
 
@@ -1521,7 +1558,9 @@ class OutlookBridge:
         with _com_operation("list calendar events"):
             return self.collect_calendar_events(calendar, days, all_events)
 
-    def collect_calendar_events(self, calendar, days, all_events):
+    def collect_calendar_events(
+        self, calendar: ComObject, days: int, all_events: bool
+    ) -> list[CalendarEvent]:
         """Run the restricted calendar query and build the event dicts."""
         items = calendar.Items
 
@@ -1545,7 +1584,7 @@ class OutlookBridge:
         # items) from ever reaching Python iteration.
         items = items.Restrict(self._calendar_range_filter(start_dt, end_dt))
 
-        events = []
+        events: list[CalendarEvent] = []
         scanned = 0
         for item in items:
             scanned += 1
@@ -1582,7 +1621,7 @@ class OutlookBridge:
                 meeting_status = self._safe_get_attr(item, "MeetingStatus")
                 entry_id, series_id = self.appointment_ids(item)
 
-                event = {
+                event: CalendarEvent = {
                     "entry_id": entry_id,
                     "series_id": series_id,
                     "subject": self._safe_get_attr(item, "Subject", "(No Subject)"),
@@ -1610,7 +1649,7 @@ class OutlookBridge:
 
         return events
 
-    def use_default_send_account(self, mail):
+    def use_default_send_account(self, mail: ComObject) -> None:
         """Send `mail` from the default account when one is set.
 
         Best effort by design: if the account can't be found or applied, Outlook
@@ -1627,15 +1666,15 @@ class OutlookBridge:
 
     def send_email(
         self,
-        to,
-        subject,
-        body,
-        cc=None,
-        bcc=None,
-        html_body=None,
-        file_paths=None,
-        save_draft=False,
-    ):
+        to: str,
+        subject: str,
+        body: str,
+        cc: str | None = None,
+        bcc: str | None = None,
+        html_body: str | None = None,
+        file_paths: Iterable[str] | None = None,
+        save_draft: bool = False,
+    ) -> str | bool:
         """
         Send an email (or save as draft)
 
@@ -1702,7 +1741,9 @@ class OutlookBridge:
                 mail.Send()
                 return True
 
-    def reply_email(self, entry_id, body, reply_all=False):
+    def reply_email(
+        self, entry_id: str, body: str, reply_all: bool = False
+    ) -> Literal[True]:
         """
         Reply to an email (O(1) direct access)
 
@@ -1728,7 +1769,7 @@ class OutlookBridge:
             reply.Send()
             return True
 
-    def forward_email(self, entry_id, to, body=""):
+    def forward_email(self, entry_id: str, to: str, body: str = "") -> Literal[True]:
         """
         Forward an email (O(1) direct access)
 
@@ -1753,7 +1794,7 @@ class OutlookBridge:
             forward.Send()
             return True
 
-    def mark_email_read(self, entry_id, unread=False):
+    def mark_email_read(self, entry_id: str, unread: bool = False) -> Literal[True]:
         """
         Mark an email as read or unread (O(1) direct access)
 
@@ -1773,7 +1814,7 @@ class OutlookBridge:
             item.Save()
             return True
 
-    def move_email(self, entry_id, folder_name):
+    def move_email(self, entry_id: str, folder_name: str) -> Literal[True]:
         """
         Move an email to a different folder (O(1) direct access)
 
@@ -1796,7 +1837,7 @@ class OutlookBridge:
             item.Move(target_folder)
             return True
 
-    def delete_email(self, entry_id):
+    def delete_email(self, entry_id: str) -> Literal[True]:
         """
         Delete an email (O(1) direct access)
 
@@ -1814,7 +1855,7 @@ class OutlookBridge:
             item.Delete()
             return True
 
-    def download_attachments(self, entry_id, download_dir):
+    def download_attachments(self, entry_id: str, download_dir: str) -> list[str]:
         """
         Download all attachments from an email
 
@@ -1847,15 +1888,15 @@ class OutlookBridge:
 
     def create_appointment(
         self,
-        subject,
-        start,
-        end,
-        location="",
-        body="",
-        all_day=False,
-        required_attendees=None,
-        optional_attendees=None,
-    ):
+        subject: str,
+        start: str,
+        end: str,
+        location: str = "",
+        body: str = "",
+        all_day: bool = False,
+        required_attendees: str | None = None,
+        optional_attendees: str | None = None,
+    ) -> str:
         """
         Create a calendar appointment
 
@@ -1900,16 +1941,16 @@ class OutlookBridge:
 
     def edit_appointment(
         self,
-        entry_id,
-        required_attendees=None,
-        optional_attendees=None,
-        subject=None,
-        start=None,
-        end=None,
-        location=None,
-        body=None,
-        series=False,
-    ):
+        entry_id: str,
+        required_attendees: str | None = None,
+        optional_attendees: str | None = None,
+        subject: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        location: str | None = None,
+        body: str | None = None,
+        series: bool = False,
+    ) -> Literal[True]:
         """
         Edit an existing appointment
 
@@ -1953,7 +1994,7 @@ class OutlookBridge:
             item.Save()
             return True
 
-    def get_appointment(self, entry_id):
+    def get_appointment(self, entry_id: str) -> Appointment | None:
         """
         Get full appointment details by entry ID (O(1) direct access)
 
@@ -2008,7 +2049,9 @@ class OutlookBridge:
                 }
         return None
 
-    def respond_to_meeting(self, entry_id, response, series=False):
+    def respond_to_meeting(
+        self, entry_id: str, response: str, series: bool = False
+    ) -> Literal[True]:
         """
         Respond to a meeting invitation (O(1) direct access)
 
@@ -2043,7 +2086,7 @@ class OutlookBridge:
             reply.Send()
             return True
 
-    def delete_appointment(self, entry_id, series=False):
+    def delete_appointment(self, entry_id: str, series: bool = False) -> Literal[True]:
         """
         Delete an appointment (O(1) direct access)
 
@@ -2064,7 +2107,7 @@ class OutlookBridge:
             item.Delete()
             return True
 
-    def list_tasks(self, include_completed=False):
+    def list_tasks(self, include_completed: bool = False) -> list[Task]:
         """
         List tasks (only incomplete by default)
 
@@ -2084,18 +2127,20 @@ class OutlookBridge:
         with _com_operation("list tasks"):
             return self.collect_tasks(tasks_folder, include_completed)
 
-    def collect_tasks(self, tasks_folder, include_completed):
+    def collect_tasks(
+        self, tasks_folder: ComObject, include_completed: bool
+    ) -> list[Task]:
         """Iterate the Tasks folder and build the task dicts."""
         items = tasks_folder.Items
 
-        tasks = []
+        tasks: list[Task] = []
         for item in items:
             try:
                 # Skip completed tasks unless include_completed is True
                 if not include_completed and item.Complete:
                     continue
 
-                task = {
+                task: Task = {
                     "entry_id": item.EntryID,
                     "subject": item.Subject
                     if hasattr(item, "Subject")
@@ -2118,7 +2163,7 @@ class OutlookBridge:
 
         return tasks
 
-    def list_all_tasks(self):
+    def list_all_tasks(self) -> list[Task]:
         """
         List all tasks including completed ones
 
@@ -2130,7 +2175,13 @@ class OutlookBridge:
         """
         return self.list_tasks(include_completed=True)
 
-    def create_task(self, subject, body="", due_date=None, importance=1):
+    def create_task(
+        self,
+        subject: str,
+        body: str = "",
+        due_date: str | Date | None = None,
+        importance: int = 1,
+    ) -> str:
         """
         Create a new task
 
@@ -2164,7 +2215,7 @@ class OutlookBridge:
             task.Save()
             return task.EntryID
 
-    def get_task(self, entry_id):
+    def get_task(self, entry_id: str) -> Task | None:
         """
         Get full task details by entry ID (O(1) direct access)
 
@@ -2200,14 +2251,14 @@ class OutlookBridge:
 
     def edit_task(
         self,
-        entry_id,
-        subject=None,
-        body=None,
-        due_date=None,
-        importance=None,
-        percent_complete=None,
-        complete=None,
-    ):
+        entry_id: str,
+        subject: str | None = None,
+        body: str | None = None,
+        due_date: str | Date | None = None,
+        importance: int | None = None,
+        percent_complete: int | None = None,
+        complete: bool | None = None,
+    ) -> Literal[True]:
         """
         Edit an existing task (O(1) direct access)
 
@@ -2257,7 +2308,7 @@ class OutlookBridge:
             item.Save()
             return True
 
-    def complete_task(self, entry_id):
+    def complete_task(self, entry_id: str) -> Literal[True]:
         """
         Mark a task as complete (O(1) direct access)
 
@@ -2278,7 +2329,7 @@ class OutlookBridge:
             item.Save()
             return True
 
-    def delete_task(self, entry_id):
+    def delete_task(self, entry_id: str) -> Literal[True]:
         """
         Delete a task (O(1) direct access)
 
@@ -2296,7 +2347,9 @@ class OutlookBridge:
             item.Delete()
             return True
 
-    def search_emails(self, filter_query, limit=100, include_non_mail=False):
+    def search_emails(
+        self, filter_query: str, limit: int = 100, include_non_mail: bool = False
+    ) -> list[Email]:
         """
         Search emails using Outlook Restrict filter (O(1) search, no iteration).
 
@@ -2396,8 +2449,12 @@ class OutlookBridge:
             return emails
 
     def search_by_sender(
-        self, sender_email, limit=100, folder="Inbox", include_non_mail=False
-    ):
+        self,
+        sender_email: str,
+        limit: int = 100,
+        folder: str = "Inbox",
+        include_non_mail: bool = False,
+    ) -> list[Email]:
         """
         Search emails by sender email address (handles Exchange addresses).
 
@@ -2444,7 +2501,7 @@ class OutlookBridge:
 
             return emails
 
-    def get_inbox_stats(self, folder="Inbox"):
+    def get_inbox_stats(self, folder: str = "Inbox") -> InboxStats:
         """
         Return cheap total/unread counts for a folder without fetching items.
 
@@ -2471,7 +2528,7 @@ class OutlookBridge:
                 "unread": int(unread),
             }
 
-    def current_user_smtp_address(self):
+    def current_user_smtp_address(self) -> str:
         """The signed-in user's SMTP address. CurrentUser.Address is an
         Exchange DN (/o=ExchangeLabs/...) on Exchange accounts."""
         user = self.namespace.CurrentUser
@@ -2485,12 +2542,12 @@ class OutlookBridge:
 
     def get_free_busy(
         self,
-        email_address=None,
-        start_date=None,
-        end_date=None,
-        entry_id=None,
-        interval_minutes=DEFAULT_FREE_BUSY_INTERVAL_MINUTES,
-    ):
+        email_address: str | None = None,
+        start_date: str | Date | None = None,
+        end_date: str | Date | None = None,
+        entry_id: str | None = None,
+        interval_minutes: int = DEFAULT_FREE_BUSY_INTERVAL_MINUTES,
+    ) -> FreeBusy | FreeBusyUnresolved:
         """
         Get the busy blocks for an email address from start_date through end_date
 
@@ -2584,7 +2641,7 @@ class OutlookBridge:
                     "resolved": False,
                 }
 
-    def get_rules(self):
+    def get_rules(self) -> ComObject:
         """Return the Rules collection of the default store (the Inbox's store).
 
         Raises:
@@ -2594,7 +2651,7 @@ class OutlookBridge:
         with _com_operation("read the inbox rules"):
             return inbox.Store.GetRules()
 
-    def list_rules(self):
+    def list_rules(self) -> list[Rule]:
         """List every inbox rule, in execution order, as dicts (see rule_to_dict).
 
         Raises:
@@ -2604,7 +2661,7 @@ class OutlookBridge:
         with _com_operation("list inbox rules"):
             return [rule_to_dict(rule) for rule in rules]
 
-    def _ensure_folder(self, path):
+    def _ensure_folder(self, path: str) -> tuple[ComObject, bool]:
         """Resolve a "\\"-separated folder path from the default account root,
         creating any missing segments. Returns (folder, created)."""
         found = self.get_folder_by_name(path)
@@ -2625,13 +2682,13 @@ class OutlookBridge:
 
     def create_rule(
         self,
-        name,
-        from_addresses,
-        subject=(),
-        except_subject=(),
-        move_to=None,
-        delete=False,
-    ):
+        name: str,
+        from_addresses: Sequence[str],
+        subject: Sequence[str] = (),
+        except_subject: Sequence[str] = (),
+        move_to: str | None = None,
+        delete: bool = False,
+    ) -> Rule:
         """
         Create an enabled, server-side inbox rule and save it.
 
@@ -2700,11 +2757,11 @@ class OutlookBridge:
         saved = require_rule(self.get_rules(), name)
         with _com_operation(f"read back inbox rule '{name}'"):
             result = rule_to_dict(saved)
-        if created_folder:
+        if created_folder and move_to:
             result["created_folder"] = move_to
         return result
 
-    def run_rule(self, name, folder="Inbox"):
+    def run_rule(self, name: str, folder: str = "Inbox") -> RuleRun:
         """
         Run a saved rule once over every message already in `folder`.
 
@@ -2729,7 +2786,7 @@ class OutlookBridge:
             "items_after": after,
         }
 
-    def delete_rule(self, name):
+    def delete_rule(self, name: str) -> Literal[True]:
         """
         Remove a rule and save.
 

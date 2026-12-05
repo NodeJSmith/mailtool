@@ -165,6 +165,7 @@ class TestGetFreeBusy:
             end_date="2026-01-06",
         )
 
+        assert result["resolved"] is True
         assert result["busy"] == [
             {
                 "start": "2026-01-05 09:30:00",
@@ -178,6 +179,7 @@ class TestGetFreeBusy:
             },
         ]
         assert result["end_date"] == "2026-01-06"
+        assert result["resolved"] is True
         assert result["interval_minutes"] == 30
 
     def test_default_window_is_the_start_day(self):
@@ -189,6 +191,7 @@ class TestGetFreeBusy:
         )
 
         assert result["end_date"] == "2026-01-05"
+        assert result["resolved"] is True
         assert result["busy"] == []
 
     def test_interval_sets_the_slot_size(self):
@@ -199,6 +202,7 @@ class TestGetFreeBusy:
         )
 
         assert recipient.asked[0][1] == 15
+        assert result["resolved"] is True
         assert result["interval_minutes"] == 15
 
     def test_range_past_what_outlook_returns_raises(self):
@@ -220,6 +224,7 @@ class TestGetFreeBusy:
             end_date="2026-01-29",
         )
 
+        assert result["resolved"] is True
         assert result["busy"] == []
 
     def test_end_before_start_raises(self):
