@@ -89,8 +89,19 @@ class FakeItem:
     def Send(self):  # noqa: N802 - mirrors Outlook COM API
         self.fail_if_requested("Send")
 
-    def Response(self, _code):  # noqa: N802 - mirrors Outlook COM API
-        self.fail_if_requested("Response")
+    def Respond(self, _code, _no_ui=False):  # noqa: N802 - mirrors Outlook COM API
+        self.fail_if_requested("Respond")
+        return FakeMeetingReply(self)
+
+
+class FakeMeetingReply:
+    """The MeetingItem that AppointmentItem.Respond returns."""
+
+    def __init__(self, item):
+        self.item = item
+
+    def Send(self):  # noqa: N802 - mirrors Outlook COM API
+        self.item.fail_if_requested("SendReply")
 
 
 class FakeNamespace:
@@ -260,7 +271,8 @@ class TestMutatorsRaise:
             ("delete_email", ("id-1",), "Delete"),
             ("mark_email_read", ("id-1",), "Save"),
             ("delete_appointment", ("id-1",), "Delete"),
-            ("respond_to_meeting", ("id-1", "accept"), "Response"),
+            ("respond_to_meeting", ("id-1", "accept"), "Respond"),
+            ("respond_to_meeting", ("id-1", "accept"), "SendReply"),
             ("delete_task", ("id-1",), "Delete"),
             ("complete_task", ("id-1",), "Save"),
             ("edit_task", ("id-1", "new subject"), "Save"),
