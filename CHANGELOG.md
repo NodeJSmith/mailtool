@@ -9,6 +9,10 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- **COM member-name check.** A unit test fails when `bridge.py` names a COM member that
+  isn't in Outlook's type library, checked against a committed snapshot
+  (`tests/data/outlook_members.json`, regenerated on Windows by
+  `tests/data/snapshot_outlook_members.py`), so CI catches it without Outlook.
 - **Inbox rules.** `mailtool rules list|create|run|delete` manages Outlook inbox rules over
   COM, with no Exchange PowerShell sign-in. `create` takes a sender, subject phrases, and
   except-subject phrases (different flags AND together; a repeated flag ORs, as in Outlook)
@@ -57,6 +61,11 @@ All notable changes to this project are documented here. The format is based on
 
 ### Fixed
 
+- **Attachments report their real MIME type and inline flag.** `content_type` and `is_inline`
+  read `Attachment.ContentType` and `Attachment.IsInline`, which Outlook doesn't have, so every
+  attachment came back `null` and `false`. They now read the MAPI properties
+  `PR_ATTACH_MIME_TAG` and `PR_ATTACHMENT_HIDDEN`, so signature logos and pasted images show
+  as inline.
 - **`respond` works.** `respond_to_meeting` called `AppointmentItem.Response`, which Outlook
   doesn't have, so every accept, decline, or tentative failed. It now calls `Respond` and sends
   the returned meeting response without showing a dialog.

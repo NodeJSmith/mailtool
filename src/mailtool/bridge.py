@@ -57,6 +57,13 @@ _SMTP_REGEX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # returns None, as it can in cached Exchange mode.
 PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001F"
 
+# Attachment MAPI properties. Outlook's Attachment object exposes neither as a member.
+# PR_ATTACHMENT_HIDDEN is True on images embedded in the body (signature logos, pasted
+# screenshots) and absent on real attachments; Exchange gives real attachments a
+# Content-ID too, so that can't tell them apart.
+PR_ATTACH_MIME_TAG = "http://schemas.microsoft.com/mapi/proptag/0x370E001F"
+PR_ATTACHMENT_HIDDEN = "http://schemas.microsoft.com/mapi/proptag/0x7FFE000B"
+
 # Outlook OlMeetingStatus enum. There is no 2, and an invite received from
 # someone else is 3, not "cancelled": cancellations are 5 and 7.
 MEETING_STATUS_LABELS = {
@@ -579,6 +586,19 @@ def _com_operation(action):
         raise
     except Exception as e:
         raise MailtoolError(f"{action} failed: {e}") from e
+
+
+def get_mapi_property(item, tag, default=None):
+    """Read a MAPI property through PropertyAccessor; `default` when the read fails.
+
+    GetProperty raises a COM error for a property the item doesn't carry, which is normal
+    for optional ones like PR_ATTACHMENT_HIDDEN. Like `_safe_get_attr`, any other COM
+    failure also returns `default`.
+    """
+    try:
+        return item.PropertyAccessor.GetProperty(tag)
+    except COM_ATTR_ERRORS:
+        return default
 
 
 def _warn_skipped(what, error):
@@ -1241,8 +1261,10 @@ class OutlookBridge:
                     "filename": self._safe_get_attr(a, "FileName", "") or "",
                     "size": self._safe_get_attr(a, "Size", 0) or 0,
                     "display_name": self._safe_get_attr(a, "DisplayName", "") or "",
-                    "content_type": self._safe_get_attr(a, "ContentType", None),
-                    "is_inline": bool(self._safe_get_attr(a, "IsInline", False)),
+                    "content_type": get_mapi_property(a, PR_ATTACH_MIME_TAG),
+                    "is_inline": bool(
+                        get_mapi_property(a, PR_ATTACHMENT_HIDDEN, False)
+                    ),
                 }
             )
         return out
@@ -1313,7 +1335,7 @@ class OutlookBridge:
                 self._safe_get_attr(item, "ReceivedTime")
             ),
             "sent_time": format_outlook_time(self._safe_get_attr(item, "SentOn")),
-            "unread": bool(self._safe_get_attr(item, "Unread", False)),
+            "unread": bool(self._safe_get_attr(item, "UnRead", False)),
             "has_attachments": self._attachment_count(item) > 0,
             "message_class": message_class,
             "to": self._safe_get_attr(item, "To", "") or "",
@@ -1747,7 +1769,7 @@ class OutlookBridge:
         """
         item = self._require_item(entry_id, "Email")
         with _com_operation("mark email"):
-            item.Unread = unread
+            item.UnRead = unread
             item.Save()
             return True
 

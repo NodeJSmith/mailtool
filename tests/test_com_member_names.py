@@ -5,6 +5,10 @@ a missing name into its default, so a misspelled or invented member passes every
 that uses a hand-written fake. tests/data/outlook_members.json is a snapshot of Outlook's
 type library (tests/data/snapshot_outlook_members.py), so this runs without Outlook.
 
+It catches a name that exists on no Outlook class. It can't tell whether a real member
+belongs to the object it's used on (`attachment.Subject` passes), and it doesn't check
+lowercase names, `[Field]` names inside Restrict filters, or names built at runtime.
+
 The check is case-sensitive although Outlook isn't, so names keep Outlook's own spelling.
 """
 
@@ -27,8 +31,15 @@ NOT_OUTLOOK = {
     "IGNORECASE": "re.IGNORECASE",
 }
 
-# Calls whose string argument names a COM member: _safe_get_attr(obj, "Name", default).
-NAME_ARG_CALLS = {"_safe_get_attr", "getattr", "hasattr", "setattr"}
+# Calls whose second argument names a COM member: _safe_get_attr(obj, "Name", default).
+NAME_ARG_CALLS = {
+    "_safe_get_attr",
+    "getattr",
+    "hasattr",
+    "setattr",
+    "set_com_ref",
+    "texts",
+}
 
 
 def com_member_names(source):
