@@ -24,7 +24,7 @@ import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from whenever import SYSTEM_TZ, Date, PlainDateTime, Time, ZonedDateTime
 
@@ -551,7 +551,7 @@ def free_busy_blocks(
             minutes=index * interval_minutes, naive_arithmetic_ok=True
         ).format(WALL_CLOCK_PATTERN)
 
-    blocks = []
+    blocks: list[FreeBusyBlock] = []
     # Slots run_start..index-1 all have run_status; a run ends when the digit
     # changes. The appended free slot ends a run that reaches the window's end.
     run_start, run_status = 0, FREE_SLOT
@@ -835,7 +835,7 @@ class OutlookBridge:
             pass
         return None
 
-    def set_default_account(self, acc_name: str) -> bool:
+    def set_default_account(self, acc_name: str) -> Literal[True]:
         """
         Set the default account by name
 
@@ -1007,7 +1007,7 @@ class OutlookBridge:
                 all_items.extend(retrieve_folder_details(subfolder, folder, depth + 1))
             return all_items
 
-        final = {}
+        final: dict[str, list[Folder]] = {}
         with _com_operation("list folders"):
             accounts = self.namespace.Folders
             for i in range(1, accounts.Count + 1):
@@ -1278,7 +1278,7 @@ class OutlookBridge:
 
     def _extract_attachments(self, item: ComObject) -> list[Attachment]:
         """Build a list of attachment-metadata dicts from a COM item."""
-        out = []
+        out: list[Attachment] = []
         with _com_operation("read attachments"):
             attachments = item.Attachments
             count = attachments.Count
@@ -1584,7 +1584,7 @@ class OutlookBridge:
         # items) from ever reaching Python iteration.
         items = items.Restrict(self._calendar_range_filter(start_dt, end_dt))
 
-        events = []
+        events: list[CalendarEvent] = []
         scanned = 0
         for item in items:
             scanned += 1
@@ -1621,7 +1621,7 @@ class OutlookBridge:
                 meeting_status = self._safe_get_attr(item, "MeetingStatus")
                 entry_id, series_id = self.appointment_ids(item)
 
-                event = {
+                event: CalendarEvent = {
                     "entry_id": entry_id,
                     "series_id": series_id,
                     "subject": self._safe_get_attr(item, "Subject", "(No Subject)"),
@@ -1741,7 +1741,9 @@ class OutlookBridge:
                 mail.Send()
                 return True
 
-    def reply_email(self, entry_id: str, body: str, reply_all: bool = False) -> bool:
+    def reply_email(
+        self, entry_id: str, body: str, reply_all: bool = False
+    ) -> Literal[True]:
         """
         Reply to an email (O(1) direct access)
 
@@ -1767,7 +1769,7 @@ class OutlookBridge:
             reply.Send()
             return True
 
-    def forward_email(self, entry_id: str, to: str, body: str = "") -> bool:
+    def forward_email(self, entry_id: str, to: str, body: str = "") -> Literal[True]:
         """
         Forward an email (O(1) direct access)
 
@@ -1792,7 +1794,7 @@ class OutlookBridge:
             forward.Send()
             return True
 
-    def mark_email_read(self, entry_id: str, unread: bool = False) -> bool:
+    def mark_email_read(self, entry_id: str, unread: bool = False) -> Literal[True]:
         """
         Mark an email as read or unread (O(1) direct access)
 
@@ -1812,7 +1814,7 @@ class OutlookBridge:
             item.Save()
             return True
 
-    def move_email(self, entry_id: str, folder_name: str) -> bool:
+    def move_email(self, entry_id: str, folder_name: str) -> Literal[True]:
         """
         Move an email to a different folder (O(1) direct access)
 
@@ -1835,7 +1837,7 @@ class OutlookBridge:
             item.Move(target_folder)
             return True
 
-    def delete_email(self, entry_id: str) -> bool:
+    def delete_email(self, entry_id: str) -> Literal[True]:
         """
         Delete an email (O(1) direct access)
 
@@ -1948,7 +1950,7 @@ class OutlookBridge:
         location: str | None = None,
         body: str | None = None,
         series: bool = False,
-    ) -> bool:
+    ) -> Literal[True]:
         """
         Edit an existing appointment
 
@@ -2049,7 +2051,7 @@ class OutlookBridge:
 
     def respond_to_meeting(
         self, entry_id: str, response: str, series: bool = False
-    ) -> bool:
+    ) -> Literal[True]:
         """
         Respond to a meeting invitation (O(1) direct access)
 
@@ -2084,7 +2086,7 @@ class OutlookBridge:
             reply.Send()
             return True
 
-    def delete_appointment(self, entry_id: str, series: bool = False) -> bool:
+    def delete_appointment(self, entry_id: str, series: bool = False) -> Literal[True]:
         """
         Delete an appointment (O(1) direct access)
 
@@ -2131,14 +2133,14 @@ class OutlookBridge:
         """Iterate the Tasks folder and build the task dicts."""
         items = tasks_folder.Items
 
-        tasks = []
+        tasks: list[Task] = []
         for item in items:
             try:
                 # Skip completed tasks unless include_completed is True
                 if not include_completed and item.Complete:
                     continue
 
-                task = {
+                task: Task = {
                     "entry_id": item.EntryID,
                     "subject": item.Subject
                     if hasattr(item, "Subject")
@@ -2256,7 +2258,7 @@ class OutlookBridge:
         importance: int | None = None,
         percent_complete: int | None = None,
         complete: bool | None = None,
-    ) -> bool:
+    ) -> Literal[True]:
         """
         Edit an existing task (O(1) direct access)
 
@@ -2306,7 +2308,7 @@ class OutlookBridge:
             item.Save()
             return True
 
-    def complete_task(self, entry_id: str) -> bool:
+    def complete_task(self, entry_id: str) -> Literal[True]:
         """
         Mark a task as complete (O(1) direct access)
 
@@ -2327,7 +2329,7 @@ class OutlookBridge:
             item.Save()
             return True
 
-    def delete_task(self, entry_id: str) -> bool:
+    def delete_task(self, entry_id: str) -> Literal[True]:
         """
         Delete a task (O(1) direct access)
 
@@ -2784,7 +2786,7 @@ class OutlookBridge:
             "items_after": after,
         }
 
-    def delete_rule(self, name: str) -> bool:
+    def delete_rule(self, name: str) -> Literal[True]:
         """
         Remove a rule and save.
 
