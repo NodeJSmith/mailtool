@@ -9,7 +9,14 @@ constants can be tested on any platform.
 import pytest
 from whenever import PlainDateTime
 
-from mailtool.bridge import _SMTP_REGEX, MAIL_ONLY_FILTER, OutlookBridge, to_outlook
+from mailtool.bridge import (
+    _SMTP_REGEX,
+    MAIL_ONLY_FILTER,
+    PR_ATTACH_MIME_TAG,
+    PR_ATTACHMENT_HIDDEN,
+    OutlookBridge,
+    to_outlook,
+)
 
 
 @pytest.mark.unit
@@ -98,13 +105,30 @@ class TestMailOnlyFilter:
         assert MAIL_ONLY_FILTER.count("[") == MAIL_ONLY_FILTER.count("]")
 
 
+class _FakePropertyAccessor:
+    """Outlook's PropertyAccessor: GetProperty raises for a property the item lacks.
+
+    pywin32 raises com_error there; AttributeError stands in, since off Windows it's the
+    only type in COM_ATTR_ERRORS.
+    """
+
+    def __init__(self, props):
+        self.props = props
+
+    def GetProperty(self, tag):  # noqa: N802 - mirrors Outlook COM API
+        if tag not in self.props:
+            raise AttributeError(tag)
+        return self.props[tag]
+
+
 class _FakeAttachment:
-    def __init__(self, filename, size):
+    def __init__(self, filename, size, props=None):
         self.FileName = filename
         self.Size = size
         self.DisplayName = filename
-        self.ContentType = "application/pdf"
-        self.IsInline = False
+        self.PropertyAccessor = _FakePropertyAccessor(
+            {PR_ATTACH_MIME_TAG: "application/pdf"} if props is None else props
+        )
 
 
 class _FakeAttachments:
@@ -129,7 +153,7 @@ class _FakeMailItem:
     To = "bob@example.com"
     CC = "carol@example.com"
     BCC = ""
-    Unread = True
+    UnRead = True
     ReceivedTime = to_outlook(PlainDateTime(2026, 7, 7, 10, 0, 0))
     SentOn = to_outlook(PlainDateTime(2026, 7, 7, 9, 55, 0))
     ConversationID = "conv-1"
@@ -172,3 +196,43 @@ class TestMailItemToDict:
         assert "body" not in d
         assert "attachments" not in d
         assert d["message_class"] == "IPM.Note"
+
+
+class _FakeAttachmentItem:
+    def __init__(self, attachments):
+        self.Attachments = _FakeAttachments(attachments)
+
+
+@pytest.mark.unit
+class TestAttachmentMetadata:
+    def test_reads_mime_type_and_inline_flag_from_mapi_properties(self):
+        bridge = OutlookBridge.__new__(OutlookBridge)
+        item = _FakeAttachmentItem(
+            [
+                _FakeAttachment(
+                    "report.pdf", 10, {PR_ATTACH_MIME_TAG: "application/pdf"}
+                ),
+                _FakeAttachment(
+                    "image001.png",
+                    5,
+                    {PR_ATTACH_MIME_TAG: "image/png", PR_ATTACHMENT_HIDDEN: True},
+                ),
+            ]
+        )
+
+        report, logo = bridge._extract_attachments(item)
+
+        assert (report["content_type"], report["is_inline"]) == (
+            "application/pdf",
+            False,
+        )
+        assert (logo["content_type"], logo["is_inline"]) == ("image/png", True)
+
+    def test_missing_mime_type_is_none(self):
+        bridge = OutlookBridge.__new__(OutlookBridge)
+
+        (attachment,) = bridge._extract_attachments(
+            _FakeAttachmentItem([_FakeAttachment("x.bin", 1, {})])
+        )
+
+        assert attachment["content_type"] is None

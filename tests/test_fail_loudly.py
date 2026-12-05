@@ -165,7 +165,7 @@ class GoodMail:
     SenderEmailType = "SMTP"
     SenderEmailAddress = "a@example.com"
     SenderName = "A"
-    Unread = True
+    UnRead = True
     To = ""
     CC = ""
 
