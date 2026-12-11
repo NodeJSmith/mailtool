@@ -15,6 +15,7 @@ from typing import NoReturn
 
 from mailtool.bridge import (
     DEFAULT_FREE_BUSY_INTERVAL_MINUTES,
+    SHOW_AS,
     MailtoolError,
     OutlookBridge,
 )
@@ -230,6 +231,11 @@ def main() -> None:
     create_appt_parser.add_argument(
         "--optional", help="Optional attendees (semicolon-separated)"
     )
+    create_appt_parser.add_argument(
+        "--show-as",
+        choices=list(SHOW_AS),
+        help="Free/busy status (default: Outlook's, which is free for --all-day)",
+    )
 
     # Get appointment command
     get_appt_parser = subparsers.add_parser(
@@ -267,6 +273,9 @@ def main() -> None:
         required=True,
         choices=["accept", "decline", "tentative"],
         help="Meeting response",
+    )
+    respond_parser.add_argument(
+        "--comment", help="Message to the organizer, included in the response"
     )
 
     # Free/busy command
@@ -318,6 +327,9 @@ def main() -> None:
     edit_appt_parser.add_argument("--end", help="New end time (YYYY-MM-DD HH:MM:SS)")
     edit_appt_parser.add_argument("--location", help="New location")
     edit_appt_parser.add_argument("--body", help="New body/description")
+    edit_appt_parser.add_argument(
+        "--show-as", choices=list(SHOW_AS), help="New free/busy status"
+    )
 
     # Tasks command
     subparsers.add_parser("tasks", help="List all tasks")
@@ -541,6 +553,7 @@ def run_command(bridge: OutlookBridge, args: argparse.Namespace) -> None:
             args.all_day,
             args.required,
             args.optional,
+            show_as=args.show_as,
         )
         print(
             json.dumps(
@@ -573,11 +586,14 @@ def run_command(bridge: OutlookBridge, args: argparse.Namespace) -> None:
             location=args.location,
             body=args.body,
             series=args.series,
+            show_as=args.show_as,
         )
         print(json.dumps({"status": "success", "message": "Appointment updated"}))
 
     elif args.command == "respond":
-        bridge.respond_to_meeting(args.id, args.response, series=args.series)
+        bridge.respond_to_meeting(
+            args.id, args.response, series=args.series, comment=args.comment
+        )
         outcome = {
             "accept": "accepted",
             "decline": "declined",

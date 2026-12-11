@@ -73,7 +73,8 @@ class FakeAppointment:
 
     def Respond(self, code, no_ui=False):  # noqa: N802 - mirrors Outlook COM API
         self.calls.append(("Respond", code, no_ui))
-        return FakeMeetingReply(self.calls)
+        self.reply = FakeMeetingReply(self.calls)
+        return self.reply
 
     def Send(self):  # noqa: N802 - mirrors Outlook COM API
         self.calls.append("Send")
@@ -81,6 +82,8 @@ class FakeAppointment:
 
 class FakeMeetingReply:
     """The MeetingItem that AppointmentItem.Respond returns; sending it sends the response."""
+
+    Body = ""
 
     def __init__(self, calls):
         self.calls = calls

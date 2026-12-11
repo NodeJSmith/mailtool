@@ -14,6 +14,7 @@ import uuid
 
 import pytest
 
+from mailtool import cli
 from mailtool.bridge import (
     DATE_PATTERN,
     WALL_CLOCK_PATTERN,
@@ -264,3 +265,36 @@ def assert_task_structure(task):
     assert isinstance(task, dict)
     assert "entry_id" in task
     assert "subject" in task
+
+
+class FakeCliBridge:
+    """Bridge double for cli.main: only the methods named in `behaviors` exist."""
+
+    def __init__(self, behaviors):
+        self.behaviors = behaviors
+
+    def __getattr__(self, name):
+        behaviors = self.__dict__.get("behaviors", {})
+        if name not in behaviors:
+            raise AttributeError(name)
+        return behaviors[name]
+
+
+@pytest.fixture
+def run_cli(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_check_platform", lambda: None)
+    monkeypatch.setattr(cli, "_check_pywin32", lambda: None)
+
+    def run(argv, real_bridge=None, **behaviors):
+        bridge = real_bridge or FakeCliBridge(behaviors)
+        monkeypatch.setattr(cli, "OutlookBridge", lambda: bridge)
+        monkeypatch.setattr(sys, "argv", ["mailtool", *argv])
+        code = 0
+        try:
+            cli.main()
+        except SystemExit as e:
+            code = e.code
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+
+    return run
