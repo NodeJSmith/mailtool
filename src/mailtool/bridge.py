@@ -74,6 +74,16 @@ MEETING_STATUS_LABELS = {
     7: "ReceivedAndCanceled",
 }
 
+# Outlook OlBusyStatus enum: an appointment's free/busy status, "Show as" in Outlook.
+SHOW_AS = {
+    "free": 0,
+    "tentative": 1,
+    "busy": 2,
+    "oof": 3,
+    "working-elsewhere": 4,
+}
+SHOW_AS_LABELS = {code: label for label, code in SHOW_AS.items()}
+
 # Maximum depth (levels below an account root) get_folder_by_name will
 # recurse into when searching for a bare folder name. Real mailbox trees
 # rarely nest more than a handful of levels deep; this just bounds
@@ -504,6 +514,17 @@ def parse_date(value) -> Date:
     if isinstance(value, Date):
         return value
     return Date.parse(value, pattern=DATE_PATTERN)
+
+
+def show_as_code(show_as):
+    """OlBusyStatus code for a SHOW_AS label, or None when `show_as` is None."""
+    if show_as is None:
+        return None
+    if show_as not in SHOW_AS:
+        raise MailtoolError(
+            f"Unknown show-as status '{show_as}' (expected one of: {', '.join(SHOW_AS)})"
+        )
+    return SHOW_AS[show_as]
 
 
 def now_wall_clock() -> PlainDateTime:
@@ -1591,6 +1612,9 @@ class OutlookBridge:
                     "location": self._safe_get_attr(item, "Location", ""),
                     "organizer": self._safe_get_attr(item, "Organizer"),
                     "all_day": self._safe_get_attr(item, "AllDayEvent", False),
+                    "show_as": SHOW_AS_LABELS.get(
+                        self._safe_get_attr(item, "BusyStatus"), "unknown"
+                    ),
                     "required_attendees": required_attendees,
                     "optional_attendees": optional_attendees,
                     "response_status": RESPONSE_STATUS_LABELS.get(
@@ -1855,6 +1879,7 @@ class OutlookBridge:
         all_day=False,
         required_attendees=None,
         optional_attendees=None,
+        show_as=None,
     ):
         """
         Create a calendar appointment
@@ -1868,13 +1893,17 @@ class OutlookBridge:
             all_day: True for all-day event
             required_attendees: Semicolon-separated list of required attendees
             optional_attendees: Semicolon-separated list of optional attendees
+            show_as: Free/busy status, a key of SHOW_AS (None keeps Outlook's
+                default, which is Free for an all-day event)
 
         Returns:
             Appointment entry ID
 
         Raises:
-            MailtoolError: If the appointment can't be created or saved.
+            MailtoolError: If `show_as` isn't a known status, or the appointment
+                can't be created or saved.
         """
+        busy_status = show_as_code(show_as)
         with _com_operation("create appointment"):
             # Prefer creating the appointment in the default account's Calendar folder
             calendar = self.get_calendar()
@@ -1891,6 +1920,9 @@ class OutlookBridge:
             appointment.Location = location
             appointment.Body = body
             appointment.AllDayEvent = all_day
+            # Set after AllDayEvent so Outlook's all-day default can't override it.
+            if busy_status is not None:
+                appointment.BusyStatus = busy_status
             if required_attendees:
                 appointment.RequiredAttendees = required_attendees
             if optional_attendees:
@@ -1909,6 +1941,7 @@ class OutlookBridge:
         location=None,
         body=None,
         series=False,
+        show_as=None,
     ):
         """
         Edit an existing appointment
@@ -1926,14 +1959,16 @@ class OutlookBridge:
             location: New location (optional)
             body: New body (optional)
             series: Required to edit a whole recurring series
+            show_as: New free/busy status, a key of SHOW_AS (optional)
 
         Returns:
             True. Failure raises instead of returning False.
 
         Raises:
-            MailtoolError: If the appointment doesn't exist, is a series and
-                `series` is False, or can't be saved.
+            MailtoolError: If `show_as` isn't a known status, the appointment
+                doesn't exist, is a series and `series` is False, or can't be saved.
         """
+        busy_status = show_as_code(show_as)
         item = self.require_appointment(entry_id, "Appointment", series)
         with _com_operation("edit appointment"):
             if required_attendees:
@@ -1950,6 +1985,8 @@ class OutlookBridge:
                 item.Location = location
             if body is not None:
                 item.Body = body
+            if busy_status is not None:
+                item.BusyStatus = busy_status
             item.Save()
             return True
 
@@ -1979,6 +2016,7 @@ class OutlookBridge:
                 )
                 response_status = self._safe_get_attr(item, "ResponseStatus")
                 meeting_status = self._safe_get_attr(item, "MeetingStatus")
+                busy_status = self._safe_get_attr(item, "BusyStatus")
 
                 return {
                     "entry_id": item_entry_id,
@@ -1994,6 +2032,7 @@ class OutlookBridge:
                     "all_day": item.AllDayEvent
                     if hasattr(item, "AllDayEvent")
                     else False,
+                    "show_as": SHOW_AS_LABELS.get(busy_status, "unknown"),
                     "required_attendees": required_attendees,
                     "optional_attendees": optional_attendees,
                     "response_status": RESPONSE_STATUS_LABELS.get(
@@ -2008,7 +2047,7 @@ class OutlookBridge:
                 }
         return None
 
-    def respond_to_meeting(self, entry_id, response, series=False):
+    def respond_to_meeting(self, entry_id, response, series=False, comment=None):
         """
         Respond to a meeting invitation (O(1) direct access)
 
@@ -2017,6 +2056,8 @@ class OutlookBridge:
                 list_calendar_events to respond to just that occurrence
             response: Response - "accept", "decline", "tentative"
             series: Required to respond to a whole recurring series
+            comment: Message to the organizer, sent in the response's body
+                (optional)
 
         Returns:
             True. Failure raises instead of returning False.
@@ -2040,6 +2081,8 @@ class OutlookBridge:
             # Respond returns the response as a MeetingItem; sending that, not the
             # appointment, is what tells the organizer. True suppresses Outlook's dialog.
             reply = item.Respond(response_map[response.lower()], True)
+            if comment:
+                reply.Body = comment
             reply.Send()
             return True
 

@@ -9,6 +9,12 @@ All notable changes to this project are documented here. The format is based on
 
 ### Added
 
+- **Show as (free/busy status) on appointments.** `create-appt` and `edit-appt` take
+  `--show-as {free,tentative,busy,oof,working-elsewhere}`, and `appointment` and `calendar`
+  report a `show_as` field (`unknown` when Outlook doesn't say). Without the flag, `create-appt` keeps Outlook's default (free for
+  an all-day event) and `edit-appt` leaves the status unchanged. (#33)
+- **Comment on a meeting response.** `respond --comment TEXT` sends the text to the
+  organizer in the accept, decline or tentative notice. (#34)
 - **COM member-name check.** A unit test fails when `bridge.py` names a COM member that
   isn't in Outlook's type library, checked against a committed snapshot
   (`tests/data/outlook_members.json`, regenerated on Windows by

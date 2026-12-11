@@ -7,12 +7,12 @@ Pure-Python (fake COM objects, no Outlook / pywin32 required).
 """
 
 import json
-import sys
 
 import pytest
 
-from mailtool import cli
 from mailtool.bridge import MailtoolError, OutlookBridge, _com_operation
+
+from .conftest import FakeCliBridge
 
 pytestmark = pytest.mark.unit
 
@@ -509,39 +509,6 @@ class TestFreeBusy:
         result = bridge.get_free_busy(email_address="a@example.com")
 
         assert result["resolved"] is False
-
-
-class FakeCliBridge:
-    """Bridge double for cli.main: only the methods named in `behaviors` exist."""
-
-    def __init__(self, behaviors):
-        self.behaviors = behaviors
-
-    def __getattr__(self, name):
-        behaviors = self.__dict__.get("behaviors", {})
-        if name not in behaviors:
-            raise AttributeError(name)
-        return behaviors[name]
-
-
-@pytest.fixture
-def run_cli(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "_check_platform", lambda: None)
-    monkeypatch.setattr(cli, "_check_pywin32", lambda: None)
-
-    def run(argv, real_bridge=None, **behaviors):
-        bridge = real_bridge or FakeCliBridge(behaviors)
-        monkeypatch.setattr(cli, "OutlookBridge", lambda: bridge)
-        monkeypatch.setattr(sys, "argv", ["mailtool", *argv])
-        code = 0
-        try:
-            cli.main()
-        except SystemExit as e:
-            code = e.code
-        captured = capsys.readouterr()
-        return code, captured.out, captured.err
-
-    return run
 
 
 def raises(exc):

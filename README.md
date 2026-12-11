@@ -31,8 +31,9 @@ mailtool --help                           # full command list
 ```
 
 Commands: `emails`, `email`, `send`, `reply`, `forward`, `mark`, `move`, `delete-email`,
-`calendar`, `edit-appt`, `delete-appt`, `freebusy`, `tasks`, `task`, `create-task`,
-`edit-task`, `delete-task`, `rules list|create|run|delete`.
+`calendar`, `appointment`, `create-appt`, `edit-appt`, `delete-appt`, `respond`,
+`freebusy`, `tasks`, `task`, `create-task`, `edit-task`, `delete-task`,
+`rules list|create|run|delete`.
 
 In `rules create`, different flags combine with AND, and a repeated flag (`--subject A
 --subject B`) matches either value, since Outlook rules can't require two subject phrases.
@@ -41,6 +42,11 @@ Each event `calendar` lists has an `entry_id` that targets just that event. For 
 meeting that's one occurrence (`<series id>@<start>`), and `series_id` names the whole
 series. `edit-appt`, `delete-appt` and `respond` change one occurrence by default; changing
 a whole series takes `--series`, and passing a series id without it is an error.
+
+`create-appt --show-as oof` (or `free`, `tentative`, `busy`, `working-elsewhere`) sets how
+the event shows on your calendar, and `edit-appt --show-as` changes it; `appointment` and
+`calendar` report it as `show_as`. An all-day event is free unless you say otherwise.
+`respond --comment "..."` includes a message to the organizer with the response.
 
 As a library:
 

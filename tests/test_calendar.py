@@ -176,6 +176,34 @@ class TestCalendar:
         # Cleanup
         cleanup_helpers["delete_calendar_by_prefix"](TEST_PREFIX)
 
+    def test_all_day_show_as_round_trips(self, bridge, test_timestamp, cleanup_helpers):
+        """An all-day event defaults to free; show_as sets and edits the status."""
+        start = now_wall_clock().date().add(days=1).at(Time())
+        end = shifted(start, days=1)
+        times = {
+            "start": start.format(WALL_CLOCK_PATTERN),
+            "end": end.format(WALL_CLOCK_PATTERN),
+            "all_day": True,
+        }
+        try:
+            default_id = bridge.create_appointment(
+                subject=f"{TEST_PREFIX}Show As Default {test_timestamp}", **times
+            )
+            oof_id = bridge.create_appointment(
+                subject=f"{TEST_PREFIX}Show As OOF {test_timestamp}",
+                show_as="oof",
+                **times,
+            )
+
+            assert bridge.get_appointment(default_id)["show_as"] == "free"
+            assert bridge.get_appointment(oof_id)["show_as"] == "oof"
+
+            bridge.edit_appointment(oof_id, show_as="busy")
+
+            assert bridge.get_appointment(oof_id)["show_as"] == "busy"
+        finally:
+            cleanup_helpers["delete_calendar_by_prefix"](TEST_PREFIX)
+
     def test_create_appointment_with_attendees(
         self, bridge, test_timestamp, cleanup_helpers
     ):
