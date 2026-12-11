@@ -145,7 +145,7 @@ class TestRespondComment:
             occurrence_id(SERIES_ID, TUE), "decline", comment="Out for an appointment"
         )
 
-        assert series.tue.reply.Body == "Out for an appointment"
+        assert series.tue.reply.sent_body == "Out for an appointment"
         assert series.tue.calls == [("Respond", 4, True), "SendReply"]
         assert series.calls == []
 
@@ -154,7 +154,7 @@ class TestRespondComment:
 
         bridge.respond_to_meeting(occurrence_id(SERIES_ID, TUE), "accept")
 
-        assert series.tue.reply.Body == ""
+        assert series.tue.reply.sent_body == ""
 
 
 class TestCli:

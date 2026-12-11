@@ -87,9 +87,11 @@ class FakeMeetingReply:
 
     def __init__(self, calls):
         self.calls = calls
+        self.sent_body = None
 
     def Send(self):  # noqa: N802 - mirrors Outlook COM API
         self.calls.append("SendReply")
+        self.sent_body = self.Body
 
 
 class FakePattern:
